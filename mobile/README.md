@@ -54,9 +54,10 @@ mobile/
   interactive `claude` sessions and any codex TUI. Mobile shows a
   "please use desktop" card for TUI sessions.
 - **No iOS native app**: iOS users tunnel via [Blink Shell](https://blink.sh/).
-- **No native push**: notifications are polled (60s) + delivered via
-  WebSocket when the tab is open. If you close the browser, you won't
-  get pinged. Existing Lark webhook still works if configured.
+- **No remote push service**: the open WebView uses a reconnecting WebSocket
+  with a 15s poll fallback. The Android connector can still raise tray alerts
+  in the background by polling through its live tunnel every 10s; iOS browsers
+  receive nothing once closed. Existing Lark webhook delivery is unchanged.
 - **Android background quirks**: Termux/Termius may kill the SSH tunnel
   in the background on aggressive Chinese ROMs (MIUI/ColorOS). Keep
   the app in foreground while using CSM.

@@ -59,7 +59,15 @@ fi
 
 echo "==> uvicorn --factory mobile.backend_patch:_factory"
 echo "    ws-ping-interval=30 ws-ping-timeout=10 (SSH-tunnel WS zombie mitigation)"
+echo "    timeout-keep-alive=75 (SSH-tunnel pooled-connection loss; see scripts/start.sh)"
 
+# --timeout-keep-alive 75 — the HTTP-side twin of the ws-ping flags above, and
+# the same failure mode: uvicorn's 5s default collided with the 5s worktime
+# poll, and through the tunnel a server-closed connection is not observed by
+# the browser before it writes the next request into it. See the long note in
+# scripts/start.sh for the measurements. Mobile suffers less than desktop only
+# because its axios client retries idempotent GETs twice (376 failures vs the
+# desktop's 3555 over the same 8 days) — the retries hide it, they don't fix it.
 if [[ "${CSM_MOBILE_FOREGROUND:-}" == "1" ]]; then
     echo "==> foreground mode (Ctrl-C to stop; no PID file written)"
     exec uvicorn \
@@ -67,7 +75,8 @@ if [[ "${CSM_MOBILE_FOREGROUND:-}" == "1" ]]; then
         --host "$HOST" \
         --port "$PORT" \
         --ws-ping-interval 30 \
-        --ws-ping-timeout 10
+        --ws-ping-timeout 10 \
+        --timeout-keep-alive 75
 fi
 
 # Daemonize so stop_mobile.sh can find it via the PID file.
@@ -77,6 +86,7 @@ nohup uvicorn \
     --port "$PORT" \
     --ws-ping-interval 30 \
     --ws-ping-timeout 10 \
+    --timeout-keep-alive 75 \
     >"$MOBILE_LOG" 2>&1 &
 mobile_pid=$!
 echo "$mobile_pid" >"$MOBILE_PID"

@@ -71,6 +71,30 @@ class Session(Base):
         server_default="claude",
         index=True,
     )
+    # The interactive picker this session is blocked on, captured from the
+    # PreToolUse hook: {"tool", "input", "tool_id", "ts"}. NULL when nothing
+    # is pending.
+    #
+    # Exists because the transcript is not a reliable carrier for a question
+    # that has not been answered yet. Normally Claude writes the tool_use
+    # record immediately, but on 2026-08-31 a session stalled its transcript
+    # writes for 40 minutes — the whole assistant turn, plain text included,
+    # only reached disk once the question was answered from the desktop. The
+    # mobile client renders from the transcript, so for those 40 minutes it
+    # had a session it knew was blocked and no options to show.
+    #
+    # The hook carries the full `questions` + `options` payload and fires at
+    # the moment the picker appears, so routing through it is immune to
+    # whatever caused that stall.
+    pending_choice: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Catalogue launcher that wrapped this spawn (e.g. "stepcode"), or NULL
+    # for a native one. Orthogonal to `agent`: a launcher runs the SAME agent
+    # binary through a gateway wrapper, so the row keeps full claude/codex
+    # semantics and every capability. Persisted only so resume can rebuild the
+    # same prefix — argv itself is not stored, and a resume that silently
+    # dropped the wrapper would move billing to a different account without
+    # saying so.
+    launcher: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # Post-hoc bind: adapters with `POST_SPAWN_BIND` capability (codex)
     # discover a per-session artifact file after spawn and record its
     # absolute path here. Adapters that pre-bake the id (claude) leave

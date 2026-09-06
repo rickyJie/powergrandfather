@@ -37,6 +37,7 @@ import AgentSelector from '../components/AgentSelector.vue'
 import AdapterFlagsPanel from '../components/AdapterFlagsPanel.vue'
 import SessionOutputViewer from '../components/SessionOutputViewer.vue'
 import { useCreateSessionForm } from '../composables/useCreateSessionForm'
+import { useSessionClisStore } from '../stores/sessionClis'
 import type { TerminalConnectionState, TerminalDisconnectReason } from '../composables/useTerminalManager'
 import { formatApiError, POLL_GET_MAX_MS } from '../api/client'
 import { createSliceRetention } from '../lib/sliceRetention'
@@ -816,6 +817,18 @@ function leavesOf(node: any): SessionRow[] {
 // schema. Adding a 3rd adapter is a zero-frontend-file change.
 const showCreate = ref(false)
 const form = useCreateSessionForm()
+
+// Launchers wrap the selected agent, so the offer depends on it. Empty list
+// hides the control entirely rather than showing a select with one dead
+// option — nobody has stepcode installed until they do.
+const sessionClis = useSessionClisStore()
+const availableLaunchers = computed(() =>
+  sessionClis.launchersFor(form.effectiveAgent.value),
+)
+const selectedLauncher = computed(() =>
+  availableLaunchers.value.find(l => l.id === form.launcher.value) ?? null,
+)
+
 const recentCwds = ref<string[]>([])
 const showBrowser = ref(false)
 const showProjectManager = ref(false)
@@ -1565,6 +1578,8 @@ watch(isTerminalMaxed, () => {
 })
 
 onMounted(async () => {
+  // Cheap + cached; the launcher control needs it before the dialog opens.
+  sessionClis.ensureLoaded()
   probePasteCapability()
   try {
     await Promise.all([refresh(), loadSessionProjects()])
@@ -1824,10 +1839,27 @@ onUnmounted(() => {
             @update:argv="(v) => { form.argv.value = v; form.markArgvDirty() }"
           />
         </section>
+        <!-- Launcher is its own control, not a Command-box prefix. Typing
+             `stepcode codex` by hand makes the adapter see a foreign argv[0]
+             and fall back to strict pass-through, silently dropping every
+             managed flag; going through this field applies the prefix after
+             the adapter has built its argv, so nothing is lost. -->
+        <section class="cf-field" v-if="availableLaunchers.length">
+          <label class="cf-label" for="cf-launcher">Run through</label>
+          <select id="cf-launcher" class="cf-select" :value="form.launcher.value ?? ''"
+            @change="(e) => form.launcher.value = (e.target as HTMLSelectElement).value || null">
+            <option value="">Direct (no wrapper)</option>
+            <option v-for="l in availableLaunchers" :key="l.id" :value="l.id">{{ l.label }}</option>
+          </select>
+          <p class="cf-hint" v-if="selectedLauncher?.caveat">{{ selectedLauncher.caveat }}</p>
+        </section>
         <section class="cf-field">
           <label class="cf-label" for="cf-argv">Command <span class="cf-optional">advanced</span></label>
           <input id="cf-argv" v-model="form.argv.value" @input="form.markArgvDirty"
             placeholder="claude / codex / bash -i / ..." class="cf-mono" />
+          <p class="cf-hint" v-if="form.launcher.value">
+            {{ selectedLauncher?.label }} wraps this command; its managed flags are kept.
+          </p>
         </section>
         <p class="cf-footnote">
           For scheduled or reviewed automation, use the

@@ -155,7 +155,7 @@ invisible to later stages.
 
 CSM substitutes placeholders in the prompt template, then hands the
 resulting string to claude. So `{ws}` in your prompt gets replaced with
-`/data/research/xyz/.workflow/reports/.../mission-id/`. That final string
+`/path/to/your-repo/.workflow/reports/.../mission-id/`. That final string
 is what claude sees.
 
 Consequence: if your prompt has bash examples with `{ws}/foo`, escape or

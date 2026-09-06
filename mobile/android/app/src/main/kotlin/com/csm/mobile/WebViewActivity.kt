@@ -1,6 +1,7 @@
 package com.csm.mobile
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.MenuItem
@@ -13,6 +14,7 @@ import androidx.core.graphics.drawable.DrawableCompat
 import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebViewFeature
 import com.csm.mobile.databinding.ActivityWebViewBinding
+import org.json.JSONObject
 
 /**
  * Full-screen WebView. Loads `http://localhost:<localPort>/m/{path}`.
@@ -149,6 +151,52 @@ class WebViewActivity : AppCompatActivity() {
         binding.webview.stopLoading()
         binding.webview.destroy()
         super.onDestroy()
+    }
+
+    /**
+     * A notification tapped while this activity is already alive.
+     *
+     * `EXTRA_PATH` was read in `onCreate` and nowhere else, so with
+     * `FLAG_ACTIVITY_SINGLE_TOP` — which every tray notification uses — the
+     * warm tap (the common one; the app is usually still resident) delivered
+     * the intent here and the path was dropped on the floor. You landed on
+     * whatever session you were last looking at, which on a phone with several
+     * live agents is the wrong one.
+     */
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val path = intent?.getStringExtra(EXTRA_PATH) ?: return
+        deepPath = path
+        // Not loaded yet — `configureWebView`'s deferred load will use the
+        // field we just set, so navigating here would race it.
+        if (!firstLoadDone) return
+        navigateInPage(path)
+    }
+
+    /**
+     * Route the SPA in place instead of reloading it.
+     *
+     * `loadUrl` would work and is one line, but it tears down the chat
+     * WebSocket and replays the transcript from scratch — on a long session
+     * that is seconds of spinner for what the user experiences as switching
+     * tabs. vue-router's history mode listens for `popstate`, so pushing the
+     * URL and dispatching one is a genuine route change with none of that.
+     * Falls back to a hard navigation if the page has no history API.
+     */
+    private fun navigateInPage(path: String) {
+        val target = "/m" + if (path.startsWith("/")) path else "/$path"
+        val quoted = JSONObject.quote(target)
+        val js = """
+            (function(p){
+              try {
+                if (location.pathname === p) return;
+                history.pushState({}, '', p);
+                window.dispatchEvent(new PopStateEvent('popstate'));
+              } catch (e) { location.href = p; }
+            })($quoted);
+        """.trimIndent()
+        binding.webview.evaluateJavascript(js, null)
     }
 
     private fun loadUrl(includeToken: Boolean): String {

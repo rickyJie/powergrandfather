@@ -307,7 +307,10 @@ class EventStream:
             # is attached (test compat).
             if self._registry is not None:
                 from glob import glob as _glob
-                for adapter in self._registry.all():
+                # `all()`, not `enabled()`: a disabled adapter's historical
+                # artifacts still must not fire IDLE if it is turned back on.
+                # Transcript-less adapters have no artifacts at all.
+                for adapter in self._ingesting_adapters(enabled_only=False):
                     for path in _glob(adapter.artifact_glob(), recursive=True):
                         try:
                             mtime = os.path.getmtime(path)
@@ -652,9 +655,23 @@ class EventStream:
             else:
                 break
 
+    def _ingesting_adapters(self, *, enabled_only: bool = True) -> list[Any]:
+        """Registered adapters that actually have a transcript to tail.
+
+        An adapter without `Capability.TRANSCRIPT` produces nothing, so
+        polling it is at best wasted work and at worst harmful: a second
+        adapter reading the SAME corpus double-ingests, which surfaces as
+        duplicated messages and double-counted usage, not as an error. The
+        capability is the contract; "their globs don't overlap" is not.
+        """
+        from csm.backends.base import Capability
+
+        pool = self._registry.enabled() if enabled_only else self._registry.all()
+        return [a for a in pool if Capability.TRANSCRIPT in a.capabilities]
+
     async def _tick_once(self) -> None:
-        """Fan out `scan_events()` across every enabled adapter concurrently,
-        then emit whatever they produced.
+        """Fan out `scan_events()` across every transcript-bearing adapter
+        concurrently, then emit whatever they produced.
 
         Concurrency + isolation (backend-review P0): each adapter runs in
         its own thread via `asyncio.to_thread` and results are collected
@@ -664,7 +681,7 @@ class EventStream:
         """
         # ---- multi-adapter path (production) ----
         if self._registry is not None:
-            adapters = self._registry.enabled()
+            adapters = self._ingesting_adapters()
             if adapters:
                 results = await asyncio.gather(
                     *(asyncio.to_thread(a.scan_events) for a in adapters),

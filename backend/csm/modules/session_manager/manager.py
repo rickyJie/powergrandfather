@@ -442,6 +442,7 @@ class SessionManager:
         extra_claude_args: list[str] | None = None,
         resume_from: str | None = None,
         agent: str = "claude",
+        launcher: str | None = None,
     ) -> Session:
         """Spawn a Claude (or `argv`-overridden) PTY child and persist a Session row.
 
@@ -459,6 +460,12 @@ class SessionManager:
             argv: process command line; defaults to the constructor's
                 `claude_argv` (`["claude"]` in production, `["bash","-i"]` in tests).
             env: environment dict; inherits current process env when None.
+            launcher: optional catalogue launcher id (e.g. "stepcode") whose
+                prefix wraps the adapter's argv. Applied AFTER `build_argv`
+                so the adapter still injects its managed sandbox / permission
+                / reasoning flags — prefixing beforehand makes the adapter see
+                a foreign argv[0] and fall back to strict pass-through, which
+                silently drops all of them.
 
         Returns:
             The persisted `Session` ORM row, with `status=RUNNING` and `pid`
@@ -576,6 +583,16 @@ class SessionManager:
             **build_kwargs,
         )
         argv = argv_result.argv
+        # Launcher decoration, deliberately AFTER build_argv: the adapter has
+        # already injected its managed flags into `argv`, and the launcher only
+        # prefixes them. Raises LauncherError (400 upstream) rather than
+        # falling back to an unwrapped spawn — asking for a gateway and quietly
+        # getting the default one bills the wrong account and stays invisible
+        # until the invoice.
+        if launcher:
+            from csm.modules.session_manager.launcher import apply_launcher
+
+            argv = apply_launcher(launcher, agent, argv)
         # Adopt the id the adapter actually put on the command line — never
         # `pre_id` directly. Test/dev argv (`["bash", "-i"]`) is strict
         # pass-through, so claiming `pre_id` there would stamp the row with a
@@ -597,6 +614,7 @@ class SessionManager:
             external_sid=external_sid,
             prompt_via_argv=prompt_via_argv,
             adapter=adapter,
+            launcher=launcher,
         )
 
     async def _commit_and_spawn(
@@ -614,6 +632,7 @@ class SessionManager:
         external_sid: str | None,
         prompt_via_argv: bool,
         adapter=None,
+        launcher: str | None = None,
     ) -> Session:
         """Commit the session row BEFORE spawning, then spawn.
 
@@ -634,7 +653,7 @@ class SessionManager:
         spawn_env = self._build_spawn_env(env)
         await self._insert_placeholder_row(
             sid=sid, cwd=cwd, type=type, title=title, run_id=run_id,
-            external_sid=external_sid, agent=agent,
+            external_sid=external_sid, agent=agent, launcher=launcher,
         )
         await self._snapshot_adapter_artifacts(adapter, sid)
         pty = await self._spawn_or_drop_placeholder(sid, argv, cwd, spawn_env, adapter)
@@ -692,6 +711,7 @@ class SessionManager:
         run_id: str | None,
         external_sid: str | None,
         agent: str,
+        launcher: str | None = None,
     ) -> None:
         """Step 1 — commit a STARTING row with no pid, before any subprocess.
 
@@ -716,6 +736,7 @@ class SessionManager:
                     associated_run_id=run_id,
                     external_session_id=external_sid,
                     agent=agent,
+                    launcher=launcher,
                 ))
                 try:
                     await db.commit()

@@ -1056,6 +1056,17 @@ class NotificationBus:
             # Which producer is this? The hook path stamps `hook_event_name`
             # into the payload (api/hooks.py); the JSONL tail never does.
             source = "hook" if (event.payload or {}).get("hook_event_name") else "jsonl"
+            # Does this report carry the turn's own words?
+            #
+            # Not every `end_turn` record does. Claude writes a thinking-only
+            # assistant message with `stop_reason=end_turn` and no `type=text`
+            # block, ~15s ahead of the record holding the actual reply — on a
+            # measured real transcript, 6 of 18 MESSAGE_ASSISTANT_DONE events
+            # were exactly that, and they appear only on turns that ran tools.
+            # A report with no words may not stand in for the turn's content
+            # anywhere below; the branches read this rather than re-deriving it.
+            _text = (event.payload or {}).get("assistant_text")
+            has_text = isinstance(_text, str) and bool(_text)
             prev_bump = self._last_assistant_done_bump.get(sid)
             if prev_bump is not None:
                 prev_ts, prev_source = prev_bump
@@ -1070,6 +1081,23 @@ class NotificationBus:
                     prev_source not in ("both", source)
                     and since_prev < self._cross_source_window_sec
                 ):
+                    if not has_text:
+                        # Same turn, so it raises nothing — but it must NOT
+                        # close the pair. Closing it here is the whole bug:
+                        # the state went to "both", the absorb below had
+                        # nothing to write and returned at its first line, and
+                        # the record that DID carry the reply arrived ~1s later
+                        # as a same-source repeat and was dropped inside the 2s
+                        # window. The body the hook had guessed then stood as
+                        # the final answer. Leaving the state on the first
+                        # producer keeps the repair slot open for whichever
+                        # record actually carries the words.
+                        log.info(
+                            "[assistant_done_dedup] textless cross-source sid=%s "
+                            "%s→%s since_prev=%.3fs — pair left open",
+                            sid, prev_source, source, since_prev,
+                        )
+                        return
                     # "both" = this turn has now been seen by both producers,
                     # so the next event — whatever its source — is a new turn
                     # and must not be swallowed by this same branch.
@@ -1099,6 +1127,13 @@ class NotificationBus:
                         since_prev,
                         self._assistant_done_dedup_sec,
                     )
+                    if has_text:
+                        # Suppressed for COUNTING, not for CONTENT. A repeat
+                        # inside this window is still allowed to be the only
+                        # place the turn's words ever appear — dropping it
+                        # outright left the body on whatever the earlier,
+                        # wordless report had guessed.
+                        await self._absorb_duplicate_assistant_done(sid, event)
                     return
             self._last_assistant_done_bump[sid] = (now_pre, source)
             # Notifications are decoupled from Session state — we do NOT touch
@@ -1126,9 +1161,17 @@ class NotificationBus:
                 # current event has no text (tool-only turn, or adapter
                 # that emits MESSAGE_ASSISTANT_DONE without assistant_text)
                 # so the notification always carries a preview.
+                # `last_assistant_msg` is a safe fallback only for a producer
+                # that is ALONE on this turn. The Stop hook is not: it fires
+                # before claude has flushed the reply, so the field still holds
+                # the PREVIOUS turn (or this turn's pre-tool preamble), and the
+                # 3-5s until the JSONL record lands is long enough for the
+                # phone's 20s tray poll to snapshot it — and the tray dedupes on
+                # notification id, so a body corrected afterwards never reaches
+                # it. No preview is honest. The previous turn's reply is not.
                 snippet_source = (
-                    assistant_text if isinstance(assistant_text, str) and assistant_text
-                    else (sess.last_assistant_msg or "")
+                    assistant_text if has_text
+                    else ("" if source == "hook" else (sess.last_assistant_msg or ""))
                 )
                 snippet = _snippet(snippet_source) if snippet_source else ""
                 now = now_utc_naive()
@@ -1196,7 +1239,15 @@ class NotificationBus:
                 await db.commit()
                 await db.refresh(n)
                 self._last_new_msg[sid] = (n.id, now, 1)
-                await self._push_inapp(n)
+                # Lark only once the row has words. The in-app push always
+                # goes — the phone and the bell want the badge NOW and both
+                # re-render when the body lands — but Lark is a one-shot
+                # delivery with no update, so firing it here would send a
+                # bodyless card and the repair below is `lark=False` by
+                # design (it exists to stop delivering one turn twice).
+                # `_absorb_duplicate_assistant_done` sends it instead when it
+                # fills a body that was empty.
+                await self._push_inapp(n, lark=bool(snippet))
 
     async def _absorb_duplicate_assistant_done(self, sid: str, event: Event) -> None:
         """Fold the second producer's report of a turn into the row we already
@@ -1241,11 +1292,16 @@ class NotificationBus:
                     )
                 ).scalars().first()
             changed = row is not None and row.body != snippet
+            # A row that had no body was never delivered to Lark (see the
+            # insert path), so this is that turn's FIRST Lark card, not a
+            # second copy of one. Filling a body that already said something
+            # stays in-app only — that is the duplicate this guard is for.
+            first_delivery = changed and not (row.body or "")
             if changed:
                 row.body = snippet
             await db.commit()
             if changed:
-                await self._push_inapp(row, lark=False)
+                await self._push_inapp(row, lark=first_delivery)
 
     async def _session_label(self, sid: str | None) -> str | None:
         """Best-effort friendly name for a CSM session id: `Session.title`

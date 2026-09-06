@@ -69,6 +69,8 @@ class ClaudeAdapter:
         Capability.HOOKS,
         Capability.INTERACTIVE_STREAM,
         Capability.RESUME_SESSION,
+        # ~/.claude/projects/**/*.jsonl, tailed by scan_events().
+        Capability.TRANSCRIPT,
         # SYNC_MEMORY is always true (markdown files, no CLI subcommand
         # to probe). SYNC_MCP / SYNC_SKILLS depend on the installed
         # claude version and appear in `probe_sync_capabilities()` only

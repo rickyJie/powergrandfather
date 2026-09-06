@@ -13,6 +13,7 @@ import AgentBadge from '../components/AgentBadge.vue'
 import AgentSelector from '../components/AgentSelector.vue'
 import BackupPanel from '../components/BackupPanel.vue'
 import SyncSettings from '../components/SyncSettings.vue'
+import AgentCliSettings from '../components/AgentCliSettings.vue'
 import { usePreferencesStore } from '../stores/preferences'
 import { useBackendsStore } from '../stores/backends'
 import {
@@ -40,10 +41,11 @@ const section = computed(() => {
   if (q === 'sync') return 'sync'
   if (q === 'lark') return 'lark'
   if (q === 'backup') return 'backup'
+  if (q === 'clis') return 'clis'
   return 'general'
 })
 
-function selectSection(next: 'general' | 'lark' | 'sync' | 'backup') {
+function selectSection(next: 'general' | 'lark' | 'sync' | 'backup' | 'clis') {
   void router.replace({
     path: '/settings',
     query: next === 'general' ? {} : { ...route.query, section: next },
@@ -344,6 +346,9 @@ function applyHintNotePreset() {
       </button>
       <button :class="{ active: section === 'sync' }" @click="selectSection('sync')">
         Sync
+      </button>
+      <button :class="{ active: section === 'clis' }" @click="selectSection('clis')">
+        Agent CLIs
       </button>
       <button :class="{ active: section === 'backup' }" @click="selectSection('backup')">
         Backup
@@ -843,6 +848,7 @@ function applyHintNotePreset() {
     </div>
 
     <SyncSettings v-else-if="section === 'sync'" embedded />
+    <AgentCliSettings v-else-if="section === 'clis'" />
     <BackupPanel v-else-if="section === 'backup'" />
     </div>
   </div>

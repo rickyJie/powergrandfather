@@ -32,7 +32,11 @@ class _StubAdapter:
         self.display_name = name
         self.icon = name[0].upper() if name else "?"
         self.color = "#888888"
-        self.capabilities = frozenset({Capability.INTERACTIVE_STREAM})
+        # TRANSCRIPT is what puts an adapter into the scan_events() fan-out
+        # at all — a stub whose whole job is yielding events must declare it.
+        self.capabilities = frozenset(
+            {Capability.INTERACTIVE_STREAM, Capability.TRANSCRIPT}
+        )
         self._events = events_to_yield or []
         self._raises = raises
         self.scan_count = 0
@@ -148,6 +152,64 @@ async def test_tick_once_emits_events_from_all_adapters(stream_with_two_adapters
 
 async def _capture(bag, ev):
     bag.append(ev)
+
+
+# ---------------------------------------------------------------------------
+# Capability gating — a PTY-only adapter must not be polled
+# ---------------------------------------------------------------------------
+
+
+def _pty_only(name: str) -> _StubAdapter:
+    """Stub shaped like a session-only CLI: spawnable, nothing to tail."""
+    a = _StubAdapter(name, [_make_ev(f"sid-{name}", name)])
+    a.capabilities = frozenset({Capability.INTERACTIVE_STREAM})
+    return a
+
+
+async def test_tick_once_skips_adapters_without_transcript(tmp_path, monkeypatch):
+    """No TRANSCRIPT capability => never scanned, even though it *could* yield.
+
+    This is what lets a bare-PTY CLI (aider, opencode, …) sit in the registry
+    and reuse every existing UI path without joining the ingestion loop. The
+    stub deliberately HAS events to hand back, so a passing assertion means
+    the gate ran, not that there was nothing to find.
+    """
+    monkeypatch.setenv("CSM_ENABLE_REAL", "1")
+    monkeypatch.setenv("CSM_ENABLE_PTYONLY", "1")
+    real = _StubAdapter("real", [_make_ev("sid-real", "real")])
+    ptyonly = _pty_only("ptyonly")
+
+    es = EventStream(
+        projects_root=tmp_path,
+        poll_interval_sec=0.1,
+        watchdog_interval_sec=60.0,
+        adapter_registry=AdapterRegistry([real, ptyonly]),
+        seed_stale_history_as_idle=False,
+    )
+    captured: list[Event] = []
+    es.subscribe(None, lambda ev: _capture(captured, ev))
+    await es._tick_once()
+
+    assert real.scan_count == 1
+    assert ptyonly.scan_count == 0, "PTY-only adapter must not be polled"
+    assert {ev.session_id for ev in captured} == {"sid-real"}
+
+
+async def test_tick_once_survives_registry_of_only_pty_adapters(tmp_path, monkeypatch):
+    """A registry with nothing to ingest ticks quietly instead of erroring."""
+    monkeypatch.setenv("CSM_ENABLE_P1", "1")
+    monkeypatch.setenv("CSM_ENABLE_P2", "1")
+    es = EventStream(
+        projects_root=tmp_path,
+        poll_interval_sec=0.1,
+        watchdog_interval_sec=60.0,
+        adapter_registry=AdapterRegistry([_pty_only("p1"), _pty_only("p2")]),
+        seed_stale_history_as_idle=False,
+    )
+    captured: list[Event] = []
+    es.subscribe(None, lambda ev: _capture(captured, ev))
+    await es._tick_once()
+    assert captured == []
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,7 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from "vue-router";
 
+import { lastSid } from "@/stores/ui";
+
 // history mode with base '/m/' — matches vite.config.ts base + backend
 // mobile_spa_fallback in mobile/backend_patch/mount.py.
 //
@@ -44,7 +46,25 @@ const routes: RouteRecordRaw[] = [
   { path: "/:pathMatch(.*)*", redirect: "/" },
 ];
 
-export default createRouter({
+const router = createRouter({
   history: createWebHistory("/m/"),
   routes,
 });
+
+// The route IS "which session is open". `/` carries no sid, so the remembered
+// one is resolved HERE, once, on the way in — rather than letting the view
+// keep a second, reactive source of truth and fall back to it.
+//
+// That fallback is what made one tap run boot() three times: the drawer wrote
+// the store, the router wrote the route, and the view wrote the route back
+// into the store, so the two took two extra rounds to agree. Each round cost a
+// meta GET, a socket teardown and a fresh 400-event history frame over the
+// tunnel — and the first round ran against the session being left, whose late
+// response then put the old title back in the header.
+router.beforeEach((to) => {
+  if (to.name !== "home") return true;
+  const last = lastSid();
+  return last ? { name: "chat", params: { sid: last }, replace: true } : true;
+});
+
+export default router;

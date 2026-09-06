@@ -23,6 +23,7 @@ from csm.models.raw_token_event import RawTokenEvent
 from csm.models.run import Run, StageExecution, StageExecutionStatus
 from csm.models.schedule import ScheduleEntry
 from csm.models.session import Session
+from csm.models.session_cli import SessionCli
 from csm.models.session_file_touch import SessionFileTouch
 from csm.models.session_project import SessionProject
 from csm.models.skill import Skill, SkillFile
@@ -46,6 +47,7 @@ __all__ = [
     "Base",
     "Session",
     "SessionFileTouch",
+    "SessionCli",
     "SessionProject",
     "ScheduleEntry",
     "Run",

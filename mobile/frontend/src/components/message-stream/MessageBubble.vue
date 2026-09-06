@@ -23,6 +23,9 @@ interface Props {
   level?: "warning";
 }
 const props = withDefaults(defineProps<Props>(), { isLatest: false });
+const emit = defineEmits<{
+  (e: "previewFile", target: { path: string; line: number | null }): void;
+}>();
 
 const isUser = computed(() => props.role === "user");
 const isSystem = computed(() => props.role === "system");
@@ -155,6 +158,24 @@ function clearPress() {
   }
 }
 
+function onContentClick(event: MouseEvent) {
+  const origin = event.target;
+  if (!(origin instanceof Element)) return;
+  const anchor = origin.closest<HTMLAnchorElement>("a[data-file-path]");
+  if (!anchor || !contentEl.value?.contains(anchor)) return;
+
+  const path = anchor.dataset.filePath;
+  if (!path) return;
+  event.preventDefault();
+  clearPress();
+  const rawLine = anchor.dataset.fileLine;
+  const parsedLine = rawLine ? Number(rawLine) : NaN;
+  emit("previewFile", {
+    path,
+    line: Number.isFinite(parsedLine) ? parsedLine : null,
+  });
+}
+
 watch(() => props.text, render);
 watch(() => props.isLatest, measureCollapse);
 onMounted(render);
@@ -191,6 +212,7 @@ onMounted(render);
       class="md-body"
       :class="{ clamped: collapsible && collapsed, cursor: showCursor, reveal: isLatest }"
       v-html="html"
+      @click="onContentClick"
       @touchstart.passive="pressStart"
       @touchend="clearPress"
       @touchmove.passive="clearPress"
@@ -313,6 +335,10 @@ onMounted(render);
   text-decoration: underline;
   text-underline-offset: 2px;
   word-break: break-all;
+}
+.md-body :deep(a[data-file-path]) {
+  text-decoration-style: dashed;
+  cursor: pointer;
 }
 .md-body :deep(blockquote) {
   margin: 0 0 10px;

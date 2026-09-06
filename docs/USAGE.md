@@ -136,7 +136,14 @@ curl -H 'X-CSM-Client: 1' -X POST http://127.0.0.1:8000/api/notifications/{nid}/
 curl -H 'X-CSM-Client: 1' -X POST http://127.0.0.1:8000/api/notifications/clear-all
 ```
 
-InApp WS：`ws://host:8000/api/notifications/ws` — 仅服务端推送，客户端不发数据。
+InApp WS：`ws://host:8000/api/notifications/ws` — 仅服务端推送，客户端可发 `ping` 换 `pong`。
+
+Session 行变更 WS：`ws://host:8000/api/sessions/events` — 连上先收一帧
+`{"type":"session.snapshot","sessions":[...]}`（当前所有 live 行），之后每当有行
+变化就收 `{"type":"session.updated","sessions":[...]}`。`sessions[]` 里是**部分行**，
+客户端应当 merge 而不是替换：它故意不带 `jsonl_present`（推送它会盖掉 detail GET
+拿到的正确值，把 Resume 按钮弄没）。服务端 1s diff 一次，没变化就不发。
+同样支持 `ping`/`pong`。
 
 ### Automation（workflows + missions；P2 后取代 M4 tasks）
 
@@ -275,7 +282,8 @@ pytest -k "token and not rollup"
 
 ## 4. 非明显坑（开发期常踩）
 
-- **默认 bind 是 `0.0.0.0:8000`**（LAN 可达）；`POST /api/sessions` 允许 argv 覆盖 → LAN 内任何人都能 spawn 进程。不要在不受信任网络上跑。argv[0] 已强制为 `claude`，其它二进制要 `CSM_ALLOW_ARBITRARY_ARGV=1`。
+- **默认 bind 是 `127.0.0.1:8000`**（仅本机）；显式绑 `0.0.0.0` 时 `POST /api/sessions` 的 argv 覆盖会变成 LAN 内任何人都能 spawn 进程，不要在不受信任网络上跑。argv[0] 必须等于所选 adapter 自己的二进制（从 `adapter.default_argv()` 读，所以 id≠二进制的 adapter 如 `cursor-agent` 也能用），其它二进制要 `CSM_ALLOW_ARBITRARY_ARGV=1`。
+- **换 agent CLI 不要手打 argv，用 `agent` / `launcher` 两个字段。** `agent` 选目录里的 CLI（`backend/csm/data/agent_clis.yaml`，只有装了的才进 registry）；`launcher` 选包装器（`stepcode`）。手打 `stepcode codex` 会让 `build_codex_argv` 看到非 `codex` 的 argv[0] 而走 strict pass-through，**静默丢掉**所有托管 flag；走 `launcher` 字段则是在 adapter 建完 argv 之后才加前缀，一个都不丢。
 - **`/api/hooks/{sid}` 做 Host header 白名单**（防 DNS rebinding），任何外部 Host 直接 403。
 - **DELETE `/api/sessions/{sid}` 阻塞最长 15s** → HTTP client timeout 调 `>= 20s`。
 - **API datetime 没 timezone**：看到 `2026-07-25T06:14:37` 默认当 UTC。

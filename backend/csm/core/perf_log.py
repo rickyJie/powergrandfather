@@ -43,6 +43,28 @@ def perf_enabled() -> bool:
     return os.environ.get("CSM_PERF_LOG") == "1"
 
 
+_PERF_ENV = "CSM_PERF_LOG"
+
+
+def misspelled_perf_env() -> str | None:
+    """Name of an env var that was probably meant to be ``CSM_PERF_LOG``.
+
+    Typing it wrong is silent in both directions: the middleware never
+    installs, and ``ingest_client_perf`` still answers 200 while writing
+    nothing. Matched positionally rather than against a fixed typo list —
+    same length and at most two differing characters, which covers both the
+    substitution that actually happened (PERP) and a transposition (PREF).
+    The ``CSM_`` prefix requirement is what keeps it from flagging unrelated
+    settings.
+    """
+    for key in os.environ:
+        if key == _PERF_ENV or len(key) != len(_PERF_ENV) or not key.startswith("CSM_"):
+            continue
+        if sum(a != b for a, b in zip(key, _PERF_ENV, strict=True)) <= 2:
+            return key
+    return None
+
+
 # ── dedicated logger → perf.log (set up once, lazily) ───────────────────────
 _perf_logger: logging.Logger | None = None
 
@@ -182,4 +204,4 @@ async def ingest_client_perf(request: Request) -> dict[str, int]:
     return {"ingested": n}
 
 
-__all__ = ["PerfLogMiddleware", "perf_enabled", "router"]
+__all__ = ["PerfLogMiddleware", "misspelled_perf_env", "perf_enabled", "router"]

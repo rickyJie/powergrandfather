@@ -24,7 +24,7 @@ The database snapshot covers 2026-06-24 through 2026-08-31.
 
 The private development repository also accumulated 325 commits between
 2026-06-28 and 2026-08-31 and was tagged from v0.1.0 through v0.9.3. The
-public repository is a sanitized source snapshot of v0.9.3: internal task
+public repository is a sanitized source snapshot of v0.10.1: internal task
 definitions, private paths, transcripts and operational data are deliberately
 not part of its Git history.
 

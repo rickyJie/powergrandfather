@@ -4,19 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "csm"
-version = "0.9.3"
-description = "Local-first console for Claude Code and Codex CLI sessions and unattended workflows"
-readme = "README.md"
-license = "MIT"
-keywords = [
-    "claude-code",
-    "codex-cli",
-    "coding-agents",
-    "agent-orchestration",
-    "workflow-automation",
-    "session-manager",
-    "local-first",
-]
+version = "0.1.0"
+description = "PowerGrandFather - Claude Session Manager"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
@@ -62,11 +51,6 @@ dev = [
     "pip-audit>=2.7",
 ]
 
-[project.urls]
-Homepage = "https://github.com/rickyJie/powergrandfather"
-Repository = "https://github.com/rickyJie/powergrandfather"
-Issues = "https://github.com/rickyJie/powergrandfather/issues"
-
 [tool.setuptools.packages.find]
 where = ["backend"]
 include = ["csm*"]
@@ -77,6 +61,10 @@ include = ["csm*"]
 # non-editable install renders unstyled pages.
 [tool.setuptools.package-data]
 "csm.api._assets" = ["*.css", "*.js", "*.html"]
+# Agent-CLI catalogue for the session module. Shipped as YAML rather than a
+# Python literal so it can be edited without a release — the CLI landscape it
+# describes turns over faster than this package does.
+"csm.data" = ["*.yaml"]
 
 [tool.ruff]
 line-length = 100

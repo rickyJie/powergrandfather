@@ -553,6 +553,29 @@
   }
   .csm-ctx-btn svg { width: 12px; height: 12px; }
   @media (max-width: 640px) {
+    .header {
+      min-height: 52px;
+      padding: 6px 10px;
+      grid-template-columns: 30px minmax(0, 1fr) auto;
+      gap: 8px;
+    }
+    .header .file-icon { width: 30px; height: 30px; }
+    .header .breadcrumb { font-size: 11px; }
+    .header .meta-group { display: none; }
+    .header .actions { gap: 4px; }
+    .header .actions .btn {
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      gap: 0;
+      justify-content: center;
+      overflow: hidden;
+      font-size: 0;
+    }
+    .header .actions .btn svg { width: 15px; height: 15px; }
+    .body { padding: 12px 8px 20px; }
+    .code-toolbar { padding: 7px 9px; }
+    .state-card { margin: 24px auto; padding: 32px 18px; }
     .csm-ctx-bar { padding: 6px 12px; gap: 6px; font-size: 11px; }
     .csm-ctx-title { max-width: 140px; }
   }

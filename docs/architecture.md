@@ -167,7 +167,7 @@ Startup — see `backend/csm/main.py:59-263`:
 5. `ToolInvocationLogger.start()` — subscribes to tool.invoked/completed.
 6. `BudgetEvaluator.start()` — 60 s tick loop.
 7. `AgentAlertEvaluator.start()` — loads rules, wires `_escalation_callback` closure that calls `escalate()` (spawns `claude -p`).
-8. `InAppSink` (in-memory) + `LarkSink(sessionmaker=sm)` (reads `lark_settings` singleton row on every `send()` — config editable via `GET/PUT /api/settings/lark`; env vars kept for one release as migration-only seed), then `NotificationBus.start()` — subscribes to all routable events.
+8. `InAppSink` (in-memory) + `SessionWatcher.start()` (1 s row diff → `WsFanout` → `/api/sessions/events`) + `LarkSink(sessionmaker=sm)` (reads `lark_settings` singleton row on every `send()` — config editable via `GET/PUT /api/settings/lark`; env vars kept for one release as migration-only seed), then `NotificationBus.start()` — subscribes to all routable events.
 9. `AgentStore` + `AgentConversationManager` (agent module private state).
 10. `AutomationRunner.start()` — subscribes to terminal + assistant_done + idle.
 11. `AutomationScheduler` constructed (started later — see step 14).
@@ -178,7 +178,7 @@ Startup — see `backend/csm/main.py:59-263`:
 16. `RollupWorker.start()` — hourly rollup + raw-event TTL (default 30 d).
 17. `UsageScheduler.start()` — `/usage` probe every 30 min via `UsagePoller`.
 
-Shutdown reverses this order (see `main.py:266-279`): `UsageScheduler → Supervisor → Orchestrator → Rollup → Scheduler → Runner → NotificationBus → AgentAlertEval → BudgetEval → ToolLogger → TokenAgg → SessionManager → EventStream`.
+Shutdown reverses this order (see `main.py:266-279`): `UsageScheduler → Supervisor → Orchestrator → Rollup → Scheduler → Runner → NotificationBus → SessionWatcher → AgentAlertEval → BudgetEval → ToolLogger → TokenAgg → SessionManager → EventStream`.
 
 ## Tech choices summary
 

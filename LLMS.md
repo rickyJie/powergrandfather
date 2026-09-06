@@ -788,7 +788,18 @@ threshold-crossed line.
   lookups by `external_session_id` filter `superseded_by IS NULL` to
   disambiguate to the chain tail.
 - `POST /api/sessions` refuses argv whose `argv[0]` isn't the adapter's
-  expected binary unless `CSM_ALLOW_ARBITRARY_ARGV=1`.
+  expected binary unless `CSM_ALLOW_ARBITRARY_ARGV=1`. The expectation is read
+  off `adapter.default_argv()`, not a name map, so an adapter whose id differs
+  from its binary (`cursor-agent`) works without a special case.
+- Two tiers of adapter. `claude` / `codex` declare `Capability.TRANSCRIPT`;
+  catalogue CLIs (`backend/csm/data/agent_clis.yaml`) become
+  `GenericPtyAdapter` with an EMPTY capability set. Tier is tested via
+  `Capability`, never by name — and `TRANSCRIPT` is what gates EventStream's
+  `scan_events()` fan-out, because two adapters over one artifact corpus
+  double-ingest silently rather than raising.
+- `Session.launcher` records a gateway wrapper (`stepcode`) applied as
+  `argv -> argv` AFTER `build_argv`. Prefixing before it makes the adapter see
+  a foreign `argv[0]` and drop every managed flag.
 - Ended sessions replay from `<session_output_dir>/<sid>.ansi`;
   live ones replay from the in-memory ring buffer
   (`output_snapshot()` returns `(bytes, "live"|"persisted"|"missing")`).

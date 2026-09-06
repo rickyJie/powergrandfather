@@ -53,6 +53,10 @@ export interface CreateSessionPayload {
   session_project_id?: string | null
   // Multi-agent v2 explicit override. Omit to use user default agent.
   agent?: string
+  // Catalogue launcher (e.g. "stepcode") that wraps the agent's own command.
+  // Orthogonal to `agent` — the wrapped agent keeps every capability, so the
+  // session is still fully chattable and resumable.
+  launcher?: string
 }
 
 export interface SessionListResult {

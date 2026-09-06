@@ -8,7 +8,6 @@ import ChatView from "../../../../frontend/src/views/ChatView.vue";
 import { sessionsApi, type SessionRow } from "../../../../frontend/src/api/sessions";
 import { useSessionsStore } from "../../../../frontend/src/stores/sessions";
 import { useChatStore } from "../../../../frontend/src/stores/chat";
-import { useUiStore } from "../../../../frontend/src/stores/ui";
 import { notificationsApi } from "../../../../frontend/src/api/notifications";
 
 // Capture the socket's callbacks so a test can deliver (or withhold) the
@@ -22,15 +21,25 @@ vi.mock("../../../../frontend/src/api/ws", () => ({
   },
 }));
 
+// Switching is driven through the ROUTER, because that is now the only thing
+// that says which session is open. The view used to accept a second source
+// (`ui.activeSid`) and write the route back into it, which is what made one tap
+// run boot() three times — so a spec that drove a store field would no longer
+// be testing the path a tap actually takes.
+const stub = { template: "<div/>" };
 const router = createRouter({
   history: createMemoryHistory(),
-  routes: [{ path: "/:pathMatch(.*)*", component: { template: "<div/>" } }],
+  routes: [
+    { path: "/", name: "home", component: stub },
+    { path: "/s/:sid", name: "chat", component: stub },
+  ],
 });
 
 function row(over: Partial<SessionRow> = {}): SessionRow {
   return {
     id: "s1",
     title: "the one I tapped",
+    title_manual: true,
     type: "interactive",
     cwd: "/repo",
     status: "running",
@@ -50,8 +59,21 @@ function row(over: Partial<SessionRow> = {}): SessionRow {
   } as SessionRow;
 }
 
+async function openSession(sid: string) {
+  await router.push(`/s/${sid}`);
+  await flushPromises();
+}
+
+// Mounted views must be torn down between tests. They share the module-level
+// router, and ChatView watches `route.params.sid` — so a wrapper left alive
+// keeps booting on every later test's navigation, firing its own meta GETs
+// against a spy that is counting them. (This is how "one GET per switch"
+// first read as four.)
+const mounted: { unmount: () => void }[] = [];
+
 async function chatView() {
   const w = mount(ChatView, { global: { plugins: [Vant, router] } });
+  mounted.push(w);
   await flushPromises();
   return w;
 }
@@ -59,31 +81,49 @@ async function chatView() {
 const title = (w: { find: (s: string) => { text: () => string } }) =>
   w.find(".title-text").text();
 
-beforeEach(() => {
+beforeEach(async () => {
   setActivePinia(createPinia());
   socketOpts = {};
   socketClose.mockClear();
+  await router.push("/");
+  await router.isReady();
   // Opening a chat fires a read receipt; let it resolve instead of letting
   // jsdom attempt a real XHR and spray AggregateErrors over the output.
   vi.spyOn(notificationsApi, "markSessionRead").mockResolvedValue(undefined as never);
 });
 
 afterEach(() => {
+  while (mounted.length) mounted.pop()!.unmount();
   vi.restoreAllMocks();
 });
 
 describe("ChatView — switching sessions", () => {
+  it("shows only eight characters for an automatically generated title", async () => {
+    useSessionsStore().upsertOne(
+      row({ title: "这是一个非常长的自动标题", title_manual: false }),
+    );
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(
+      row({ title: "这是一个非常长的自动标题", title_manual: false }) as never,
+    );
+    await openSession("s1");
+
+    const w = await chatView();
+
+    expect(title(w)).toBe("这是一个非常长的");
+    expect(w.find(".title-text").attributes("title")).toBe("这是一个非常长的自动标题");
+  });
+
   it("shows the tapped session's title before the meta GET answers", async () => {
     // The drawer's list already carries title/cwd/agent. Waiting a full
     // /api/sessions/{sid} round trip to use them is what made the header look
     // like it updated slowly — and for that whole round trip it was showing
     // the session the user had just LEFT.
-    useSessionsStore().items = [row()];
+    useSessionsStore().upsertOne(row());
     let resolveGet: (r: SessionRow) => void = () => {};
     vi.spyOn(sessionsApi, "get").mockReturnValue(
       new Promise<SessionRow>((res) => { resolveGet = res; }) as never,
     );
-    useUiStore().setActive("s1");
+    await openSession("s1");
 
     const w = await chatView();
 
@@ -98,26 +138,93 @@ describe("ChatView — switching sessions", () => {
   it("never leaves the previous session's title up when the new one is uncached", async () => {
     // Cold deep link: nothing to seed from. The sid is a worse title but it is
     // at least about the right session; the old one is just wrong.
-    const store = useSessionsStore();
-    store.items = [row()];
+    useSessionsStore().upsertOne(row());
     vi.spyOn(sessionsApi, "get").mockResolvedValue(row() as never);
-    useUiStore().setActive("s1");
+    await openSession("s1");
     const w = await chatView();
     expect(title(w)).toBe("the one I tapped");
 
-    store.items = []; // uncached target
     vi.spyOn(sessionsApi, "get").mockReturnValue(new Promise<SessionRow>(() => {}) as never);
-    useUiStore().setActive("s2-uncached");
-    await flushPromises();
+    await openSession("s2-uncached");
 
     expect(title(w)).not.toBe("the one I tapped");
     expect(title(w)).toBe("s2-uncac"); // sid.slice(0, 8)
   });
 
-  it("opens the transcript socket off the cached row, not after the GET", async () => {
-    useSessionsStore().items = [row()];
+  it("a slow GET for the session you LEFT cannot take the header back", async () => {
+    // The regression this whole refactor exists for. The header used to be a
+    // local ref that every meta response assigned to, last-write-wins, so a
+    // request issued for s1 that landed after the switch to s2 put s1's title
+    // back — "the content switched but the title didn't". The row now lands in
+    // the store keyed by ID, where nothing is rendering it.
+    const store = useSessionsStore();
+    store.upsertOne(row());
+    store.upsertOne(row({ id: "s2", title: "second" }));
+
+    let answerS1: (r: SessionRow) => void = () => {};
+    vi.spyOn(sessionsApi, "get").mockImplementation(((sid: string) =>
+      sid === "s1"
+        ? new Promise<SessionRow>((res) => { answerS1 = res; })
+        : Promise.resolve(row({ id: sid, title: "second" }))) as never);
+
+    await openSession("s1");
+    const w = await chatView();
+    await openSession("s2");
+    expect(title(w)).toBe("second");
+
+    // s1's response finally arrives, long after we left it.
+    answerS1(row({ id: "s1", title: "the one I tapped" }));
+    await flushPromises();
+
+    expect(title(w)).toBe("second");
+    // ...and it wasn't thrown away either: it is cached for switching back.
+    expect(store.byId["s1"].title).toBe("the one I tapped");
+  });
+
+  it("costs exactly one meta GET per switch", async () => {
+    // It used to cost three. `ui.activeSid` and `route.params.sid` were both
+    // inputs to `sid`, and boot() assigned the route's value back into the
+    // store, so the two took two extra rounds to agree — each round a GET, a
+    // socket teardown and a fresh 400-event history frame over the tunnel.
+    const store = useSessionsStore();
+    store.upsertOne(row());
+    store.upsertOne(row({ id: "s2", title: "second" }));
+    const get = vi
+      .spyOn(sessionsApi, "get")
+      .mockImplementation((async (sid: string) => row({ id: sid })) as never);
+
+    await openSession("s1");
+    await chatView();
+    expect(get).toHaveBeenCalledTimes(1);
+
+    get.mockClear();
+    socketClose.mockClear();
+    await openSession("s2");
+
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledWith("s2");
+    // One teardown for the session being left, not three.
+    expect(socketClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends the read receipt on the tap, not after the meta GET", async () => {
+    // The local half of a receipt is synchronous, so gating it behind
+    // /api/sessions/{sid} spent a whole tunnel round trip with the red dot
+    // still on a chat that was already open on screen.
+    useSessionsStore().upsertOne(row({ unread_count: 3 }));
     vi.spyOn(sessionsApi, "get").mockReturnValue(new Promise<SessionRow>(() => {}) as never);
-    useUiStore().setActive("s1");
+    await openSession("s1");
+
+    await chatView();
+
+    expect(notificationsApi.markSessionRead).toHaveBeenCalledWith("s1");
+    expect(useSessionsStore().byId["s1"].unread_count).toBe(0);
+  });
+
+  it("opens the transcript socket off the cached row, not after the GET", async () => {
+    useSessionsStore().upsertOne(row());
+    vi.spyOn(sessionsApi, "get").mockReturnValue(new Promise<SessionRow>(() => {}) as never);
+    await openSession("s1");
 
     await chatView();
 
@@ -127,9 +234,9 @@ describe("ChatView — switching sessions", () => {
   });
 
   it('does not claim "No messages yet" while the transcript is still coming', async () => {
-    useSessionsStore().items = [row()];
+    useSessionsStore().upsertOne(row());
     vi.spyOn(sessionsApi, "get").mockResolvedValue(row() as never);
-    useUiStore().setActive("s1");
+    await openSession("s1");
 
     const w = await chatView();
 
@@ -150,9 +257,9 @@ describe("ChatView — switching sessions", () => {
       type: "history",
       events: [{ type: "user_message", ts: "2026-08-26T00:00:00", text: "hi" }],
     } as never);
-    useSessionsStore().items = [row()];
+    useSessionsStore().upsertOne(row());
     vi.spyOn(sessionsApi, "get").mockResolvedValue(row() as never);
-    useUiStore().setActive("s1");
+    await openSession("s1");
 
     const w = await chatView();
 
@@ -161,14 +268,13 @@ describe("ChatView — switching sessions", () => {
   });
 
   it("keeps a session that is only unreachable, and drops one that is really gone", async () => {
-    useSessionsStore().items = [row()];
-    const store = useUiStore();
+    useSessionsStore().upsertOne(row());
 
     // Transport blip: the row we can already render must survive it.
     vi.spyOn(sessionsApi, "get").mockRejectedValue(
       Object.assign(new Error("timeout"), { code: "ECONNABORTED" }),
     );
-    store.setActive("s1");
+    await openSession("s1");
     const w = await chatView();
     expect(title(w)).toBe("the one I tapped");
 
@@ -176,27 +282,44 @@ describe("ChatView — switching sessions", () => {
     vi.spyOn(sessionsApi, "get").mockRejectedValue(
       Object.assign(new Error("not found"), { response: { status: 404 } }),
     );
-    store.setActive("s1-gone");
-    await flushPromises();
+    await openSession("s1-gone");
     expect(title(w)).not.toBe("the one I tapped");
   });
 
   it("does not carry the previous session's banners into the new one", async () => {
-    useSessionsStore().items = [row(), row({ id: "s2", title: "second" })];
+    const store = useSessionsStore();
+    store.upsertOne(row());
+    store.upsertOne(row({ id: "s2", title: "second" }));
     vi.spyOn(sessionsApi, "get").mockImplementation(
       (async (sid: string) => row({ id: sid })) as never,
     );
-    useUiStore().setActive("s1");
+    await openSession("s1");
     const w = await chatView();
 
     socketOpts.onEvent?.({ type: "session_status", status: "empty" } as never);
     await flushPromises();
     expect(w.text()).toContain("No messages yet — send one to start.");
 
-    useUiStore().setActive("s2");
-    await flushPromises();
+    await openSession("s2");
 
     // s2 is a different session; nothing has said it is empty.
     expect(w.text()).not.toContain("No messages yet — send one to start.");
+  });
+
+  it("a status push moves the header without a refetch", async () => {
+    // The header's live dot and status line used to come only from the boot
+    // GET, and the session WS sends `session_status` exactly once, at connect
+    // — so "running" was frozen for as long as you stayed in the chat.
+    const store = useSessionsStore();
+    store.upsertOne(row({ status: "running" }));
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(row({ status: "running" }) as never);
+    await openSession("s1");
+    const w = await chatView();
+    expect(w.find(".dot").classes()).toContain("live");
+
+    store.upsertOne({ id: "s1", status: "exited" });
+    await flushPromises();
+
+    expect(w.find(".dot").classes()).not.toContain("live");
   });
 });

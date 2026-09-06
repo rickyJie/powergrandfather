@@ -7,22 +7,26 @@ import MessageInput from "@/components/message-stream/MessageInput.vue";
 import TuiSessionCard from "@/components/TuiSessionCard.vue";
 import ChoicePanel from "@/components/ChoicePanel.vue";
 import SessionChangesSheet from "@/components/SessionChangesSheet.vue";
+import FilePreviewOverlay from "@/components/FilePreviewOverlay.vue";
 import { sessionsApi, type SessionRow } from "@/api/sessions";
 import { useSessionMessageSocket, type ChatWebSocket } from "@/api/ws";
 import { useChatStore } from "@/stores/chat";
 import { useSessionsStore } from "@/stores/sessions";
 import { useNotificationsStore } from "@/stores/notifications";
 import { useUiStore, haptic } from "@/stores/ui";
+import { displaySessionTitle } from "@/lib/sessionTitle";
 import {
   detectPendingChoice,
+  pendingChoiceFromServer,
   multiSelectKeys,
   submitAnswersKeys,
   type ChoiceOption,
 } from "@/lib/pendingChoice";
 
-// Immersive, chat-first session view. The session id comes from the route
-// (/s/:sid deep link) or, at the bare "/" home, from the persisted active
-// session. Session switching happens in the drawer (☰), not a route stack.
+// Immersive, chat-first session view. The session id comes from the route and
+// ONLY from the route — `/` resolves the remembered session in the router
+// guard before this view ever mounts. Session switching happens in the drawer
+// (☰), not a route stack.
 const route = useRoute();
 const router = useRouter();
 const chat = useChatStore();
@@ -30,12 +34,22 @@ const sessionsStore = useSessionsStore();
 const notifStore = useNotificationsStore();
 const ui = useUiStore();
 
-const sid = computed(
-  () => (route.params.sid as string | undefined) || ui.activeSid || ""
-);
+const sid = computed(() => (route.params.sid as string | undefined) || "");
 
-const session = ref<SessionRow | null>(null);
+// The row is READ from the store, never held here. A local ref was
+// last-write-wins across every in-flight `/api/sessions/{sid}`, so a slow GET
+// for the session you just left would overwrite the one you just opened — see
+// the comment on `byId` in stores/sessions.ts.
+const session = computed<SessionRow | null>(
+  () => sessionsStore.byId[sid.value] ?? null
+);
 const loadingMeta = ref(false);
+const fullSessionTitle = computed(
+  () => session.value?.title?.trim() || (sid.value ? sid.value.slice(0, 8) : "No session"),
+);
+const visibleSessionTitle = computed(() =>
+  displaySessionTitle(session.value, fullSessionTitle.value),
+);
 const stopping = ref(false);
 const interrupting = ref(false);
 // Composer component ref — used to restore the draft if a fire-and-forget send
@@ -154,7 +168,29 @@ const currentTool = computed(() => session.value?.current_tool || "");
 // / plan approval), surface tappable buttons that write the raw key sequence to
 // the PTY. Options come from the JSONL tool_use; the "manual" row is a hedge for
 // calibrating the picker's keystrokes (arrow vs number) against a live prompt.
-const pendingChoice = computed(() => detectPendingChoice(transcript.value));
+// Server-reported picker wins over the transcript-derived one. Both parse the
+// same tool input through the same builder, so they cannot disagree about what
+// a question means — but only the server copy exists while the question is
+// still unanswered. Claude normally writes the tool_use straight away; on
+// 2026-08-31 a session held the whole assistant turn back for 40 minutes and
+// this screen had a session it knew was blocked with no options to show.
+const pendingChoice = computed(() => {
+  const fromServer = chat.serverChoice[sid.value];
+  // Drop the server copy once the transcript shows it answered. The hook that
+  // clears it only fires on the NEXT tool or at turn end, which can trail the
+  // tool_use_result by seconds; without this the panel lingers over a question
+  // that is already settled.
+  const settled =
+    fromServer?.tool_id &&
+    transcript.value.some(
+      (e) => e.type === "tool_use_result" && e.tool_id === fromServer.tool_id
+    );
+  if (!settled) {
+    const hooked = pendingChoiceFromServer(fromServer);
+    if (hooked) return hooked;
+  }
+  return detectPendingChoice(transcript.value);
+});
 const choosing = ref(false);
 
 // Client-side state machine mirroring the real AskUserQuestion TUI. A single
@@ -342,38 +378,37 @@ async function onAction(item: { name: string }) {
   }
 }
 
-async function loadSession() {
-  if (!sid.value) {
-    session.value = null;
-    return;
-  }
+/** Fetch `target`'s row into the store.
+ *
+ *  `target` is captured by the caller, not re-read off `sid` — and the result
+ *  is stored BY ID, so a response that arrives after the user has switched
+ *  away is still applied, just to the row it is actually about. It is never
+ *  wrong, only late; keeping it makes switching back instant. Only the
+ *  loading FLAG is epoch-guarded, because that one really does describe "the
+ *  screen right now". */
+async function loadSession(target: string, epoch: number) {
+  if (!target) return;
   loadingMeta.value = true;
   try {
-    session.value = await sessionsApi.get(sid.value);
+    sessionsStore.upsertOne(await sessionsApi.get(target));
   } catch (e) {
     // 404 is the only answer that means the row is really gone. Everything
     // else is the tunnel — and throwing away a session we can already render
     // (seeded from the drawer's list) because one request blipped turns a
     // hiccup into "Session not found" on a session that is perfectly alive.
     if ((e as { response?: { status?: number } })?.response?.status === 404) {
-      session.value = null;
-      showToast({ message: "Session not found", type: "fail" });
-    } else if (!session.value) {
+      sessionsStore.removeOne(target);
+      // Also drop it as the remembered session. The router guard reopens that
+      // one at "/", so leaving a purged sid there makes every cold start land
+      // on a dead session and stay there.
+      ui.forget();
+      if (epoch === bootEpoch) showToast({ message: "Session not found", type: "fail" });
+    } else if (!sessionsStore.byId[target]) {
       showToast({ message: "Could not load session", type: "fail" });
     }
   } finally {
-    loadingMeta.value = false;
+    if (epoch === bootEpoch) loadingMeta.value = false;
   }
-}
-
-/** The row the drawer already holds for `sid`, if any.
- *
- *  Everything the header shows — title, cwd, live dot, agent — is already in
- *  the list the user just tapped a row in. Rendering it immediately is what
- *  makes the header switch WITH the tap instead of one `/api/sessions/{sid}`
- *  round trip later. */
-function cachedRow(): SessionRow | null {
-  return sessionsStore.items.find((s) => s.id === sid.value) ?? null;
 }
 
 // A resumed session leaves a chain of dead rows that all share one JSONL: they
@@ -536,9 +571,8 @@ async function doRename() {
   const title = renameText.value.trim();
   if (!title) return;
   try {
-    const updated = await sessionsApi.patch(sid.value, { title });
-    session.value = updated;
-    sessionsStore.upsertOne(updated);
+    // One write: the header reads the store, so upserting IS updating it.
+    sessionsStore.upsertOne(await sessionsApi.patch(sid.value, { title }));
     showToast({ message: "Renamed", type: "success", duration: 800 });
   } catch {
     showToast({ message: "Rename failed", type: "fail" });
@@ -564,9 +598,9 @@ async function doArchive() {
   if (archiving.value) return;
   archiving.value = true;
   try {
-    const updated = await sessionsApi.setArchived(sid.value, !isArchived.value);
-    session.value = updated;
-    sessionsStore.upsertOne(updated);
+    sessionsStore.upsertOne(
+      await sessionsApi.setArchived(sid.value, !isArchived.value)
+    );
     showToast({ message: isArchived.value ? "Archived" : "Unarchived", duration: 800 });
   } catch {
     showToast({ message: "Failed", type: "fail" });
@@ -632,12 +666,26 @@ async function killSession() {
 
 /** After stop/kill, leave this (now dead) chat: open the drawer to pick another. */
 function goAfterRemoval() {
-  ui.setActive(null);
+  // Forget BEFORE navigating: the router guard resolves the remembered session
+  // at "/", so a stale memory here would bounce us straight back into the
+  // session we just killed.
+  ui.forget();
   router.replace("/");
   ui.openDrawer();
 }
 
-// ---- changes / diff ----
+// ---- linked-file preview / changes / diff ----
+// A markdown link in an assistant message opens the existing guarded backend
+// preview without navigating away from the chat (and its live socket).
+const previewOpen = ref(false);
+const previewPath = ref("");
+const previewLine = ref<number | null>(null);
+function openFilePreview(target: { path: string; line: number | null }) {
+  previewPath.value = target.path;
+  previewLine.value = target.line;
+  previewOpen.value = true;
+}
+
 // The changed-files + diff bottom sheets live in <SessionChangesSheet>, which
 // owns its own fetch state; here we just toggle it open.
 const changesOpen = ref(false);
@@ -645,11 +693,11 @@ function openChanges() {
   changesOpen.value = true;
 }
 
-// A session switch flips both route.params.sid AND ui.activeSid, on different
-// ticks — so the watcher fires boot() twice for one switch. Without a guard the
-// two runs interleave across the `await loadSession()` and the later one's
-// socket clobbers the earlier's into an un-closed orphan. This epoch token lets
-// a superseded boot bail before it attaches.
+// One switch is now one boot — the route is the only thing that says which
+// session is open, so nothing can fire this a second time for the same tap
+// (it used to fire three times; see stores/ui.ts). The epoch token is still
+// load-bearing for a FAST second tap: two switches can overlap across the
+// awaits below, and the older run must not attach its socket over the newer's.
 let bootEpoch = 0;
 
 // ---- read receipts ----
@@ -657,7 +705,7 @@ let bootEpoch = 0;
 // something has to mark them read or they never clear. That "something" is a
 // user gesture — opening a chat, and leaving it — never an incoming message:
 // the Android app raises its tray notification from whatever is still unread
-// (polling `only_unread=true` every 20s), so clearing on push would race the
+// (polling `only_unread=true` every 10s), so clearing on push would race the
 // poller and swallow the alert on a backgrounded phone.
 let readReceiptFor: string | null = null;
 
@@ -669,33 +717,36 @@ function sendReadReceipt(target: string | null) {
 
 async function boot() {
   const epoch = ++bootEpoch;
+  const target = sid.value;
   // Leaving counts too: replies that landed while you sat in the chat have
   // been read, and would otherwise badge the session you just came from.
-  if (readReceiptFor && readReceiptFor !== sid.value) {
+  if (readReceiptFor && readReceiptFor !== target) {
     sendReadReceipt(readReceiptFor);
     readReceiptFor = null;
   }
-  const routeSid = route.params.sid as string | undefined;
-  if (routeSid) ui.setActive(routeSid);
-  chat.setActive(sid.value || null);
+  chat.setActive(target || null);
   teardownSocket();
-  if (!sid.value) {
-    session.value = null;
+  if (!target) {
     stopHydrate();
     // Nothing to show yet — nudge the drawer open so the user picks a session.
     ui.openDrawer();
     return;
   }
-  // Swap the header to the new session NOW. Whatever is on screen belongs to
-  // the session we just left, and leaving it up for a round trip doesn't read
-  // as "loading", it reads as the wrong session — or as a title that updates
-  // slowly. `null` when we have no cached row is still better: the header
-  // falls back to the sid, which is at least about the right session.
-  const seeded = cachedRow();
-  session.value = seeded;
+  ui.remember(target);
+  // Keep this row through a live-only list refresh: it may be an ended session
+  // reached by deep link, which the drawer's query will never return.
+  sessionsStore.pin(target);
+  // The read receipt goes out on the GESTURE, not after the meta round trip.
+  // Its local half — notifications marked read, the row's badge zeroed — is
+  // synchronous, so gating it behind `/api/sessions/{sid}` meant a full tunnel
+  // round trip of red dot on a chat already open on screen. Safe to send for a
+  // sid we haven't verified: mark-session-read 404s harmlessly on a bogus one.
+  sendReadReceipt(target);
+  readReceiptFor = target;
   // The cached row already says which agent this is and whether it's a dead
   // resumed row, so the transcript socket does not have to wait behind the
   // meta GET. That round trip was pure dead time before the first message.
+  const seeded = sessionsStore.byId[target] ?? null;
   const canAttachEarly =
     !!seeded &&
     !seeded.superseded_by &&
@@ -704,24 +755,18 @@ async function boot() {
     beginHydrate();
     attachSocket();
   }
-  await loadSession();
+  await loadSession(target, epoch);
   if (epoch !== bootEpoch) return; // a newer boot superseded us — don't attach
   // If this row was resumed into a newer one, redirect to the live head so the
   // user isn't stranded on a read-only dead row (reads work, sends 409).
-  if (session.value?.superseded_by) {
-    const head = await resolveLiveHead(session.value);
+  const fresh = sessionsStore.byId[target] ?? null;
+  if (fresh?.superseded_by) {
+    const head = await resolveLiveHead(fresh);
     if (epoch !== bootEpoch) return;
-    if (head && head !== sid.value) {
-      ui.setActive(head);
+    if (head && head !== target) {
       router.replace(`/s/${head}`); // re-triggers boot() on the live head
       return;
     }
-  }
-  // Fire-and-forget: nothing on screen waits on it, and a flaky tunnel must
-  // not delay the socket.
-  if (session.value) {
-    sendReadReceipt(sid.value);
-    readReceiptFor = sid.value;
   }
   // Reconcile the early attach against what the server actually said: open one
   // if the cache couldn't (cold deep link), close one the fresh row disowns
@@ -744,11 +789,12 @@ onBeforeUnmount(() => {
   teardownSocket();
 });
 
-// Re-boot when the deep-link sid OR the drawer-selected active session changes.
+// One source, one boot. `route.params.sid` is the whole of "which session is
+// open" — see the note in stores/ui.ts for what the second source cost.
 watch(
-  () => [route.params.sid, ui.activeSid],
+  () => route.params.sid,
   (n, o) => {
-    if (n[0] === o[0] && n[1] === o[1]) return;
+    if (n === o) return;
     loadingMeta.value = true;
     boot();
   }
@@ -765,8 +811,8 @@ watch(
       <div class="title-block" @click="session && openRename()">
         <div class="title-line">
           <span class="dot" :class="{ live: isLive }" v-if="session" />
-          <span class="title-text">
-            {{ session?.title || (sid ? sid.slice(0, 8) : "No session") }}
+          <span class="title-text" :title="fullSessionTitle">
+            {{ visibleSessionTitle }}
           </span>
         </div>
         <div v-if="currentTool" class="subline mono">{{ currentTool }}</div>
@@ -827,6 +873,7 @@ watch(
         class="stream"
         @load-older="onLoadOlder"
         @load-until="onLoadUntil"
+        @preview-file="openFilePreview"
       />
 
       <!-- interactive choice panel: tappable options for an in-terminal picker -->
@@ -876,7 +923,14 @@ watch(
       <van-field v-model="renameText" placeholder="New title" class="rename-field" />
     </van-dialog>
 
-    <!-- changed files + diff (self-contained sheets) -->
+    <!-- linked file preview + changed files diff -->
+    <FilePreviewOverlay
+      v-if="sid"
+      :sid="sid"
+      :path="previewPath"
+      :line="previewLine"
+      v-model:show="previewOpen"
+    />
     <SessionChangesSheet v-if="sid" :sid="sid" v-model:show="changesOpen" />
   </div>
 </template>

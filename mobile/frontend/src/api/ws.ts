@@ -325,3 +325,18 @@ export function useSessionMessageSocket(
 ): ChatWebSocket {
   return new ChatWebSocket(`/api/sessions/${sid}/messages`, opts);
 }
+
+/**
+ * App-level stream of session-ROW changes (status, current_tool, unread, …).
+ *
+ * One socket for every session rather than one per session: the drawer renders
+ * all of them and the chat header renders one, and both read the same store,
+ * so a single stream is what keeps them from disagreeing. Frames are
+ * `{type:"session.snapshot"|"session.updated", sessions:[partial rows]}` —
+ * see backend `modules/session_manager/watcher.py`.
+ */
+export function useSessionEventsSocket(
+  opts: ChatWebSocketOptions
+): ChatWebSocket {
+  return new ChatWebSocket("/api/sessions/events", opts);
+}

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   detectPendingChoice,
+  pendingChoiceFromServer,
   arrowSelectKeys,
   multiSelectKeys,
   submitAnswersKeys,
@@ -141,5 +142,94 @@ describe("multiSelectKeys", () => {
 describe("submitAnswersKeys", () => {
   it("is a bare Enter for the final Submit screen", () => {
     expect(submitAnswersKeys).toBe(ENTER);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Server-sourced picker (PreToolUse hook)
+// ---------------------------------------------------------------------------
+//
+// The transcript is not a reliable carrier for a question that has not been
+// answered yet. Claude normally writes the tool_use immediately, but on
+// 2026-08-31 a session held a whole assistant turn back for 40 minutes and it
+// only reached disk once the question had been answered from the desktop —
+// the chat screen knew the session was blocked and had nothing to render for
+// the entire time. The hook fires when the picker appears, so this path does
+// not depend on that write landing.
+
+describe("pendingChoiceFromServer", () => {
+  const ASK_INPUT = {
+    questions: [
+      {
+        question: "Where do the samples come from?",
+        options: [{ label: "A path" }, { label: "Synthetic" }],
+      },
+    ],
+  };
+
+  it("returns null for nothing pending", () => {
+    expect(pendingChoiceFromServer(null)).toBeNull();
+    expect(pendingChoiceFromServer(undefined)).toBeNull();
+  });
+
+  it("builds the same panel the transcript path would", () => {
+    const fromHook = pendingChoiceFromServer({
+      tool: "AskUserQuestion",
+      tool_id: "toolu_1",
+      input: ASK_INPUT,
+    });
+    const fromTranscript = detectPendingChoice([
+      toolStart("AskUserQuestion", "toolu_1", ASK_INPUT),
+    ]);
+    // Identical parsing, only the source differs — the two must never disagree
+    // about what a given tool input means.
+    expect(fromHook).toEqual(fromTranscript);
+  });
+
+  it("synthesises a stable id when the hook omits one", () => {
+    // The answer state machine resets whenever toolId changes. An empty id that
+    // later flipped to the transcript's real one would rewind a half-answered
+    // multi-question picker back to question 1.
+    const a = pendingChoiceFromServer({
+      tool: "AskUserQuestion",
+      input: ASK_INPUT,
+      ts: "2026-08-31T13:36:42Z",
+    });
+    const b = pendingChoiceFromServer({
+      tool: "AskUserQuestion",
+      input: ASK_INPUT,
+      ts: "2026-08-31T13:36:42Z",
+    });
+    expect(a?.toolId).toBeTruthy();
+    expect(a?.toolId).toBe(b?.toolId);
+  });
+
+  it("gives different calls different ids", () => {
+    const a = pendingChoiceFromServer({
+      tool: "AskUserQuestion", input: ASK_INPUT, ts: "2026-08-31T10:00:00Z",
+    });
+    const b = pendingChoiceFromServer({
+      tool: "AskUserQuestion", input: ASK_INPUT, ts: "2026-08-31T11:00:00Z",
+    });
+    expect(a?.toolId).not.toBe(b?.toolId);
+  });
+
+  it("handles ExitPlanMode too", () => {
+    const pc = pendingChoiceFromServer({ tool: "ExitPlanMode", input: {} });
+    expect(pc?.kind).toBe("plan");
+    expect(pc?.steps[0].options).toHaveLength(2);
+  });
+
+  it("ignores a tool that is not a picker", () => {
+    expect(pendingChoiceFromServer({ tool: "Bash", input: { command: "ls" } })).toBeNull();
+  });
+
+  it("returns null when the question carries no options", () => {
+    expect(
+      pendingChoiceFromServer({
+        tool: "AskUserQuestion",
+        input: { questions: [{ question: "free text?" }] },
+      })
+    ).toBeNull();
   });
 });

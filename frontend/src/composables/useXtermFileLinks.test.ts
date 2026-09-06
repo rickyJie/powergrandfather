@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 // Imported, not re-declared: this one is exported by the module that owns it
 // (`lib/ossLink.ts`), shared with the markdown renderer, so a copy here could
@@ -154,41 +154,144 @@ describe('S3_URI_RE (shared with the chat renderer)', () => {
   })
 })
 
-describe('s3:// matcher registration is gated on the server config', () => {
-  // The regex blocks above test `S3_URI_RE` in isolation, which stays valid
-  // whether or not the matcher is ever registered. Without this block the
-  // gate added in `attachXtermFileLinks` would have zero coverage — and a
-  // terminal that underlines `s3://` on an install with no OSS host sends the
-  // user to a 503. Counting providers is enough: it isolates the one `if`.
-  function fakeTerm() {
-    let count = 0
-    const term = {
-      registerLinkProvider: () => {
-        count += 1
-        return { dispose() {} }
-      },
-      buffer: { active: { getLine: () => null } },
-    }
-    return { term, providers: () => count }
+// ---------------------------------------------------------------------------
+// Harness for the provider side of the composable.
+//
+// These build a real-ish buffer line — a CELL ARRAY, not just a string —
+// because the whole point of the range tests below is that cells and code
+// units disagree. Which glyphs are double-width is TEST DATA here on purpose:
+// production reads the widths off the buffer instead of deciding them, so a
+// width table living in both places could never drift them apart.
+// ---------------------------------------------------------------------------
+const WIDE_RE = /[ᄀ-ᅟ⺀-〾ぁ-㏿㐀-䶿一-鿿ꀀ-꓏가-힣豈-﫿︰-﹯＀-｠￠-￦]/
+
+function fakeLine(text: string, cols = 200) {
+  const cells: { chars: string; width: number }[] = []
+  for (const ch of text) {
+    const wide = WIDE_RE.test(ch)
+    cells.push({ chars: ch, width: wide ? 2 : 1 })
+    if (wide) cells.push({ chars: '', width: 0 })  // trailing half of the glyph
   }
+  while (cells.length < cols) cells.push({ chars: '', width: 1 })
+  return {
+    length: cells.length,
+    getCell: (x: number) => {
+      const c = cells[x]
+      return c ? { getChars: () => c.chars, getWidth: () => c.width } : undefined
+    },
+  }
+}
 
-  it('registers one fewer provider when no OSS host is configured', () => {
-    setOssConfigured(true)
-    const open = fakeTerm()
-    attachXtermFileLinks(open.term as never, 'sid-1')
+interface FoundLink { text: string; start: number; end: number }
 
+function fakeTerm(lines: string[]) {
+  const providers: { provideLinks(y: number, cb: (l: unknown[] | undefined) => void): void }[] = []
+  const term = {
+    registerLinkProvider: (p: never) => {
+      providers.push(p)
+      return { dispose() {} }
+    },
+    buffer: {
+      active: {
+        getLine: (i: number) => (lines[i] === undefined ? null : fakeLine(lines[i])),
+      },
+    },
+  }
+  // Every provider is asked for the row, exactly as xterm's Linkifier does.
+  const linksOn = (y: number): FoundLink[] => {
+    const out: FoundLink[] = []
+    for (const p of providers) {
+      p.provideLinks(y, (links) => {
+        for (const l of (links ?? []) as { text: string; range: { start: { x: number }, end: { x: number } } }[]) {
+          out.push({ text: l.text, start: l.range.start.x, end: l.range.end.x })
+        }
+      })
+    }
+    return out
+  }
+  return { term, linksOn, count: () => providers.length }
+}
+
+describe('s3:// links are gated on the server config, per hover', () => {
+  // The regex blocks above test `S3_URI_RE` in isolation, which stays valid
+  // whether or not a link is ever offered. Without this block the gate in
+  // `attachXtermFileLinks` would have zero coverage — and a terminal that
+  // underlines `s3://` on an install with no OSS host sends the user to a 503.
+  const line = '  s3://example-bucket/temp/report_progress_2026-09-02_v3.html'
+
+  it('offers no s3 link while the gate is shut', () => {
     setOssConfigured(false)
-    const shut = fakeTerm()
-    attachXtermFileLinks(shut.term as never, 'sid-1')
-
-    expect(open.providers() - shut.providers()).toBe(1)
+    const t = fakeTerm([line])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    expect(t.linksOn(1).filter((l) => l.text.startsWith('s3://'))).toEqual([])
   })
 
-  it('leaves the file and http matchers registered either way', () => {
-    // The gate must remove exactly the s3 provider, not disable the composable.
+  it('offers the link once the gate opens, WITHOUT re-attaching', () => {
+    // The regression this pins: the gate used to be read at registration time,
+    // so a terminal attached before `/api/version` answered (or on a page load
+    // where that request was lost in the tunnel) stayed dead for its whole
+    // life — reloading the page was the only cure.
     setOssConfigured(false)
-    const shut = fakeTerm()
-    attachXtermFileLinks(shut.term as never, 'sid-1')
-    expect(shut.providers()).toBeGreaterThan(0)
+    const t = fakeTerm([line])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    expect(t.linksOn(1).filter((l) => l.text.startsWith('s3://'))).toEqual([])
+
+    setOssConfigured(true)
+    expect(t.linksOn(1).filter((l) => l.text.startsWith('s3://'))).toEqual([
+      { text: line.trim(), start: 3, end: 2 + line.trim().length },
+    ])
+  })
+
+  it('leaves the file and http matchers working either way', () => {
+    // The gate must silence exactly the s3 provider, not the composable.
+    setOssConfigured(false)
+    const t = fakeTerm(['edit backend/csm/api/files.py:32'])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    expect(t.linksOn(1).map((l) => l.text)).toEqual(['backend/csm/api/files.py'])
+  })
+})
+
+describe('link ranges are measured in cells, not code units', () => {
+  // Regression: `match.index` was used as the column directly. Every CJK glyph
+  // ahead of a path shifts the real column one further right than its code-unit
+  // index, so the underline drifted LEFT of the text — hovering the URI did
+  // nothing while hovering the prose beside it opened the link. codex narrates
+  // in Chinese around the paths it prints, so this was its normal case.
+  beforeEach(() => setOssConfigured(true))
+  afterEach(() => setOssConfigured(false))
+
+  it('anchors an s3 URI that follows CJK prose', () => {
+    // 17 wide glyphs ahead of the URI: code-unit index 21, cell column 39.
+    const prose = '• 收到目标路径。我会上传最新版 报告到 '
+    const uri = 's3://example-bucket/temp/'
+    const t = fakeTerm([`${prose}${uri}，文件名保持不变。`])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+
+    const link = t.linksOn(1).find((l) => l.text.startsWith('s3://'))
+    expect(link).toEqual({ text: uri, start: 39, end: 63 })
+    // Belt and braces: the naive mapping would have produced 22 — 17 columns
+    // adrift — and the span must stay exactly as wide as the URI (all ASCII).
+    expect(link!.end - link!.start + 1).toBe(uri.length)
+  })
+
+  it('anchors a file path that follows CJK prose', () => {
+    const t = fakeTerm(['修改了 backend/csm/api/files.py 这个文件'])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+
+    const link = t.linksOn(1).find((l) => l.text.endsWith('files.py'))
+    // '修改了' = 3 wide glyphs (6 cells) + ' ' → the path starts at column 8.
+    expect(link).toEqual({ text: 'backend/csm/api/files.py', start: 8, end: 31 })
+  })
+
+  it('is unchanged for a pure-ASCII line', () => {
+    const t = fakeTerm(['see /etc/hosts.txt for details'])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    expect(t.linksOn(1)).toEqual([{ text: '/etc/hosts.txt', start: 5, end: 18 }])
+  })
+
+  it('returns nothing for a row past the end of the buffer', () => {
+    const t = fakeTerm(['only one line'])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    expect(t.linksOn(9)).toEqual([])
   })
 })

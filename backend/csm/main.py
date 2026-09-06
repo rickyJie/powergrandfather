@@ -20,6 +20,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from csm.adapters.inapp_sink import InAppSink
 from csm.adapters.lark_sink import LarkSink
+from csm.adapters.ws_fanout import WsFanout
 from csm.api.agent_alerts import router as agent_alerts_router
 from csm.api.agents import router as agents_router
 from csm.api.automation import router as automation_router
@@ -38,6 +39,7 @@ from csm.api.preferences import router as preferences_router
 from csm.api.pricing import router as pricing_router
 from csm.api.projects import router as projects_router
 from csm.api.proxy_env import router as proxy_env_router
+from csm.api.session_clis import router as session_clis_router
 from csm.api.session_projects import router as session_projects_router
 from csm.api.sessions import router as sessions_router
 from csm.api.sync import router as sync_router
@@ -56,6 +58,7 @@ from csm.modules.agent.conversation import AgentConversationManager
 from csm.modules.automation.runner import AutomationRunner
 from csm.modules.automation.scheduler import AutomationScheduler
 from csm.modules.session_manager.manager import SessionManager
+from csm.modules.session_manager.watcher import SessionWatcher
 from csm.modules.supervisor.agent import SupervisorAgent
 from csm.modules.sync.agent import SyncAgent
 from csm.modules.sync.orchestrator import SyncOrchestrator
@@ -111,6 +114,8 @@ class Subsystems(NamedTuple):
     budget_evaluator: BudgetEvaluator
     agent_alert_evaluator: AgentAlertEvaluator
     inapp_sink: InAppSink
+    session_sink: WsFanout
+    session_watcher: SessionWatcher
     lark_sink: LarkSink
     notification_bus: NotificationBus
     agent_store: AgentStore
@@ -139,6 +144,56 @@ class Subsystems(NamedTuple):
     worktime_tracker: WorktimeTracker
     worktime_heartbeat: HeartbeatManager
     worktime_reaped: int
+
+
+async def _register_user_defined_clis(registry: AdapterRegistry, sessionmaker) -> None:
+    """Add `session_cli` user rows to the registry as GenericPtyAdapters.
+
+    Only rows whose binary resolves right now. A registry entry for something
+    uninstalled would be a selectable option that can only fail; the Settings
+    list reads the DB directly, so a broken row stays visible and fixable there.
+
+    Failures are logged and swallowed — a bad user row must not stop boot. The
+    built-in adapters are the product; this is an extra.
+    """
+    from sqlalchemy import select
+
+    from csm.backends.catalogue import CliSpec, resolve_binary
+    from csm.backends.generic_pty.adapter import GenericPtyAdapter
+    from csm.models import SessionCli
+
+    try:
+        async with sessionmaker() as db:
+            rows = (await db.execute(select(SessionCli))).scalars().all()
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not load user-defined session CLIs", exc_info=True
+        )
+        return
+    for row in rows:
+        if not row.user_defined:
+            continue
+        try:
+            spec = CliSpec(
+                id=row.id,
+                label=row.label or row.id,
+                kind=row.kind or "external",
+                bins=tuple(row.bins or [row.id]),
+                argv=tuple(row.argv or ["{bin}"]),
+                homepage=row.homepage,
+                caveat=row.caveat,
+                wraps=frozenset(row.wraps or []),
+            )
+            if spec.is_launcher:
+                continue  # launchers decorate; they are not registry members
+            binary = resolve_binary(spec)
+            if binary is None:
+                continue
+            registry.register(GenericPtyAdapter(spec, binary=binary))
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "skipping user-defined CLI %r", row.id, exc_info=True
+            )
 
 
 async def _probe_and_merge_sync_capabilities(registry: AdapterRegistry) -> None:
@@ -306,6 +361,11 @@ async def _build_subsystems(app: FastAPI) -> Subsystems:
     # here so downstream subsystems (EventStream, SessionManager) share
     # the same instance.
     adapter_registry = build_default_registry()
+    # User-defined catalogue entries live in the DB, so they can only join the
+    # registry once the sessionmaker exists. Registered unconditionally when
+    # installed: `enabled` governs whether the New Session picker OFFERS a CLI,
+    # not whether an explicit request for it can be honoured.
+    await _register_user_defined_clis(adapter_registry, sm)
 
     await _probe_and_merge_sync_capabilities(adapter_registry)
 
@@ -387,6 +447,17 @@ async def _build_subsystems(app: FastAPI) -> Subsystems:
     await agent_alert_eval.start()
 
     inapp_sink = InAppSink()
+    # Session-row change push. Its own fan-out and its own socket rather than
+    # a new envelope on the notification stream, whose flat wire format
+    # already has consumers. See modules/session_manager/watcher.py for why it
+    # diffs rows instead of subscribing to EventStream.
+    session_sink = WsFanout(label="session sink")
+    session_watcher = SessionWatcher(
+        sessionmaker=sm,
+        sink=session_sink,
+        tick_interval_sec=settings.session_watch_interval_sec,
+    )
+    await session_watcher.start()
     # LarkSink reads the singleton `lark_settings` row on every send();
     # UI edits via PUT /api/settings/lark take effect without restart.
     # `send()` self-skips when the row is missing / disabled / has no
@@ -506,6 +577,8 @@ async def _build_subsystems(app: FastAPI) -> Subsystems:
         budget_evaluator=budget_eval,
         agent_alert_evaluator=agent_alert_eval,
         inapp_sink=inapp_sink,
+        session_sink=session_sink,
+        session_watcher=session_watcher,
         lark_sink=lark_sink,
         notification_bus=notif_bus,
         agent_store=agent_store,
@@ -541,6 +614,8 @@ def _wire_state(app: FastAPI, subs: Subsystems) -> None:
     app.state.budget_evaluator = subs.budget_evaluator
     app.state.agent_alert_evaluator = subs.agent_alert_evaluator
     app.state.inapp_sink = subs.inapp_sink
+    app.state.session_sink = subs.session_sink
+    app.state.session_watcher = subs.session_watcher
     app.state.lark_sink = subs.lark_sink
     app.state.notification_bus = subs.notification_bus
     app.state.agent_store = subs.agent_store
@@ -665,6 +740,7 @@ async def lifespan(app: FastAPI):
     await subs.automation_scheduler.stop()
     await subs.automation_runner.stop()
     await subs.notification_bus.stop()
+    await subs.session_watcher.stop()
     await subs.agent_alert_evaluator.stop()
     await subs.budget_evaluator.stop()
     await subs.tool_logger.stop()
@@ -680,7 +756,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="PowerGrandFather - Claude Session Manager",
-    version="0.9.3",
+    version="0.10.1",
     lifespan=lifespan,
 )
 
@@ -791,12 +867,26 @@ app.add_middleware(
 # Opt-in request-latency logging (CSM_PERF_LOG=1). Added LAST so it is the
 # outermost middleware and times the full server handling; correlates with the
 # frontend via X-Request-Id (see csm.core.perf_log). Zero cost when disabled.
-from csm.core.perf_log import PerfLogMiddleware, perf_enabled  # noqa: E402
+from csm.core.perf_log import PerfLogMiddleware, misspelled_perf_env, perf_enabled  # noqa: E402
 from csm.core.perf_log import router as perf_router  # noqa: E402
 
 if perf_enabled():
     app.add_middleware(PerfLogMiddleware)
     logging.getLogger("csm").info("perf logging ENABLED → perf.log (CSM_PERF_LOG=1)")
+else:
+    # Say so out loud. Being off used to be indistinguishable from being on and
+    # having nothing to report, and the frontend keeps POSTing its failure
+    # records to /api/clientperf either way — they get a 200 and are dropped.
+    # A whole day of client evidence (117 beacons on 2026-09-04) was discarded
+    # because the process had been started with CSM_PERP_LOG=1, one transposed
+    # letter, with nothing anywhere saying the sink was a no-op.
+    _typo = misspelled_perf_env()
+    logging.getLogger("csm").warning(
+        "perf logging DISABLED — /api/clientperf accepts and DROPS client "
+        "records. Set CSM_PERF_LOG=1 to capture them.%s",
+        f" (found {_typo}=... in the environment — did you mean CSM_PERF_LOG?)"
+        if _typo else "",
+    )
 
 # Mount the client-perf ingest route UNCONDITIONALLY. The frontend beacon POSTs
 # to /api/clientperf on slow/failed requests regardless of the server's
@@ -826,6 +916,7 @@ app.include_router(missions_router)
 app.include_router(files_router)
 app.include_router(events_router)
 app.include_router(backends_router)
+app.include_router(session_clis_router)
 app.include_router(preferences_router)
 app.include_router(sync_router)
 app.include_router(proxy_env_router)
@@ -844,7 +935,6 @@ async def health(request: Request) -> dict[str, object]:
         "sync_drift": ("drift_poller", "_task"),
         "usage_poll": ("usage_scheduler", "_task"),
         "rollup": ("rollup_worker", "_task"),
-        "ports": ("port_registry", "_task"),
     }
     tasks: dict[str, str] = {}
     for name, (state_name, attr_name) in task_specs.items():

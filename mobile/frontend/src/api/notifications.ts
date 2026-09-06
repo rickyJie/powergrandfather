@@ -1,4 +1,5 @@
 import { http } from "./client";
+import { ChatWebSocket } from "./ws";
 
 /** Raw wire shape from GET /api/notifications and the WS broadcast. */
 export interface RawNotification {
@@ -48,7 +49,13 @@ export interface UnreadSummary {
 export const notificationsApi = {
   list: async (limit = 50, offset = 0) => {
     const data = (
-      await http.get("/api/notifications", { params: { limit, offset } })
+      // Notification snapshots are tiny and latency-sensitive. Do not let one
+      // poisoned pooled connection consume the client's general 20s timeout
+      // before its retry gets a fresh connection.
+      await http.get("/api/notifications", {
+        params: { limit, offset },
+        timeout: 8_000,
+      })
     ).data as { count: number; items: RawNotification[] };
     return {
       count: data.count,
@@ -57,7 +64,9 @@ export const notificationsApi = {
   },
 
   unreadSummary: async (): Promise<UnreadSummary> => {
-    const data = (await http.get("/api/notifications/unread-summary")).data as {
+    const data = (
+      await http.get("/api/notifications/unread-summary", { timeout: 8_000 })
+    ).data as {
       total_unread: number;
       by_session?: Record<string, number>;
     };
@@ -76,16 +85,17 @@ export const notificationsApi = {
   clearAll: async () => (await http.post("/api/notifications/clear-all")).data,
 };
 
-export function buildNotificationsWsUrl(): string {
-  const scheme = window.location.protocol === "https:" ? "wss" : "ws";
-  const host = window.location.host;
-  const token = (() => {
-    try {
-      return localStorage.getItem("csm_access_token");
-    } catch {
-      return null;
-    }
-  })();
-  const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-  return `${scheme}://${host}/api/notifications/ws${qs}`;
+export function useNotificationsSocket(options: {
+  onNotification: (notification: RawNotification) => void;
+  onOpen?: () => void;
+  onClose?: () => void;
+}): ChatWebSocket {
+  return new ChatWebSocket("/api/notifications/ws", {
+    onOpen: options.onOpen,
+    onClose: options.onClose,
+    onRaw: (data) => {
+      if (!data || typeof data !== "object" || !("id" in data)) return;
+      options.onNotification(data as RawNotification);
+    },
+  });
 }

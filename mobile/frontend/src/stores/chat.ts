@@ -1,10 +1,16 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
-import type { SessionNode, TranscriptEvent, WSEvent } from "@/api/ws-events";
+import type {
+  ServerPendingChoice,
+  SessionNode,
+  TranscriptEvent,
+  WSEvent,
+} from "@/api/ws-events";
 import {
   isHistory,
   isHistoryPage,
   isSessionStatus,
+  isPendingChoice,
   isError,
   isTranscript,
 } from "@/api/ws-events";
@@ -79,6 +85,12 @@ export const useChatStore = defineStore("chat", () => {
   // including the part that hasn't been paged in. Served once with the history
   // frame and left alone afterwards — live messages append to it below.
   const sessionNodes = ref<Record<string, SessionNode[]>>({});
+  // The picker a session is blocked on, as reported by the server from the
+  // PreToolUse hook. Kept separate from `transcripts` because it is NOT a
+  // transcript event: an unanswered tool_use only reaches the JSONL when
+  // claude flushes it, and a stalled flush left this screen with a session it
+  // knew was blocked and nothing to offer.
+  const serverChoice = ref<Record<string, ServerPendingChoice | null>>({});
   // Pending optimistic echoes awaiting their JSONL round-trip, per cid.
   const pendingUser = ref<
     Record<string, { id: string; text: string; ts: number }[]>
@@ -164,6 +176,12 @@ export const useChatStore = defineStore("chat", () => {
     ensure(cid);
     if (isSessionStatus(ev)) {
       status.value[cid] = ev.status;
+      if ("pending_choice" in ev) serverChoice.value[cid] = ev.pending_choice ?? null;
+      return;
+    }
+    if (isPendingChoice(ev)) {
+      serverChoice.value[cid] = ev.pending_choice ?? null;
+      if (ev.status) status.value[cid] = ev.status;
       return;
     }
     if (isHistory(ev)) {
@@ -197,6 +215,9 @@ export const useChatStore = defineStore("chat", () => {
       // rather than merging — anything we appended locally is already in the
       // server's copy by now.
       if (ev.nodes) sessionNodes.value[cid] = [...ev.nodes];
+      // Always assign, including when absent: a reconnect after the question
+      // was answered must clear a stale panel, not leave the old one up.
+      serverChoice.value[cid] = ev.pending_choice ?? null;
       return;
     }
     if (isHistoryPage(ev)) {
@@ -302,12 +323,14 @@ export const useChatStore = defineStore("chat", () => {
    *  repopulates it; the cost is one replay frame, not lost data. */
   function evictTranscript(cid: string) {
     delete transcripts.value[cid];
+    delete serverChoice.value[cid];
     delete pendingUser.value[cid];
     delete historyMeta.value[cid];
   }
 
   function clear(cid: string) {
     delete transcripts.value[cid];
+    delete serverChoice.value[cid];
     delete status.value[cid];
     delete lastError.value[cid];
     delete unread.value[cid];
@@ -321,6 +344,7 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   return {
+    serverChoice,
     transcripts,
     status,
     lastError,

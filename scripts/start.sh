@@ -62,7 +62,25 @@ echo "[start] uvicorn on ${SCHEME}://$HOST:$PORT (logs: $LOGFILE)"
 if [ "$SCHEME" = "http" ]; then
   echo "[start] plain HTTP (mobile /m/ over SSH tunnel needs this). Desktop-only LAN box wanting right-click paste: CSM_ENABLE_TLS=1 ./scripts/start.sh (after ./scripts/gen-cert.sh)"
 fi
+# --timeout-keep-alive: uvicorn's default is 5s, which is exactly the console's
+# worktime poll period — so every poll raced the server's idle close. On
+# localhost the FIN lands instantly and the browser silently retries on a fresh
+# connection, which is why this was invisible for months. Through the SSH
+# tunnel the FIN is delayed by the forwarder, so the browser writes the request
+# into a socket it still believes is open: the write succeeds locally, the
+# remote channel is already gone, and no response ever comes. Measured
+# 2026-09-01 over 8 days of paired client/server perf records: 3737 of 3969
+# client-side failures never reached the server at all (no first byte, no
+# server record), and 100% of them coincided with OTHER requests being served
+# fine through the same tunnel within +/-10s — the tunnel never dropped, it
+# just lost whichever requests picked a poisoned pooled connection.
+# /api/hooks/* — the one path that never reuses a connection and never
+# traverses the tunnel — failed 0 times out of 6721.
+# 75s must exceed every client-side interval (worktime poll 5s, WS ping 25s,
+# worktime heartbeat 30s) so the server never closes first; it is also nginx's
+# keepalive_timeout default. Cost is idle connections held ~70s longer.
 nohup uvicorn csm.main:app --host "$HOST" --port "$PORT" --log-level info \
+  --timeout-keep-alive 75 \
   "${SSL_ARGS[@]}" \
   > "$LOGFILE" 2>&1 &
 UVICORN_PID=$!

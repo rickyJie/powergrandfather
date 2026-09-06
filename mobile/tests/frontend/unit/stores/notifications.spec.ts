@@ -3,8 +3,12 @@ import { setActivePinia, createPinia } from "pinia";
 import MockAdapter from "axios-mock-adapter";
 import { useNotificationsStore } from "../../../../frontend/src/stores/notifications";
 import { useChatStore } from "../../../../frontend/src/stores/chat";
-import { normalizeNotification } from "../../../../frontend/src/api/notifications";
+import {
+  notificationsApi,
+  normalizeNotification,
+} from "../../../../frontend/src/api/notifications";
 import { http } from "../../../../frontend/src/api/client";
+import { NOTIFICATION_POLL_INTERVAL_MS } from "../../../../frontend/src/stores/notifications";
 
 // Backend wire shape: read_at / dismissed_at / created_at (nullable ISO),
 // NOT read / dismissed / ts booleans. These tests pin the REAL contract.
@@ -29,6 +33,12 @@ describe("notifications store", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     mock = new MockAdapter(http);
+  });
+
+  afterEach(() => {
+    mock.restore();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("normalizeNotification maps the backend wire shape", () => {
@@ -89,6 +99,20 @@ describe("notifications store", () => {
     expect(store.items[0].read).toBe(false);
     expect(store.unreadCount).toBe(1);
   });
+
+  it("uses a 15s visible-state poll fallback", async () => {
+    vi.useFakeTimers();
+    mock.onGet("/api/notifications").reply(200, { count: 0, items: [] });
+    const store = useNotificationsStore();
+
+    store.startPolling();
+    await vi.advanceTimersByTimeAsync(NOTIFICATION_POLL_INTERVAL_MS - 1);
+    expect(mock.history.get).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mock.history.get).toHaveLength(1);
+    store.stopPolling();
+  });
 });
 
 // The bell is gone; `unreadBySession` is what replaced it. It has to carry the
@@ -113,6 +137,7 @@ describe("notifications store — the per-session badge that replaced the bell",
 
   afterEach(() => {
     mock.restore();
+    vi.restoreAllMocks();
   });
 
   it("groups unread new_message rows by session", async () => {
@@ -188,6 +213,121 @@ describe("notifications store — the per-session badge that replaced the bell",
 
     expect(post).not.toHaveBeenCalled();
     expect(store.unreadBySession).toEqual({ s1: 1 });
+  });
+
+  it("does not let an older refresh response erase a concurrent push", async () => {
+    let resolveList: (value: { count: number; items: never[] }) => void = () => {};
+    vi.spyOn(notificationsApi, "list").mockReturnValue(
+      new Promise((resolve) => {
+        resolveList = resolve;
+      }),
+    );
+    const store = useNotificationsStore();
+
+    const pending = store.refresh();
+    store.ingestPush(msg("live", "s2"));
+    resolveList({ count: 0, items: [] });
+    await pending;
+
+    expect(store.items.map((item) => item.id)).toContain("live");
+    expect(store.unreadBySession).toEqual({ s2: 1 });
+  });
+});
+
+/**
+ * "I tapped it and the red dot is still there."
+ *
+ * Two different bugs wore that description. The SLOW one was the receipt being
+ * sent after the meta GET (fixed in ChatView). The STICKY one is here: the POST
+ * was fire-and-forget with every error swallowed and no retry, while the 60s
+ * poll replaces `items` wholesale from a server that still says unread — so one
+ * request lost on the tunnel and the dot came back.
+ */
+describe("notifications store — a read receipt that survives a lost request", () => {
+  let mock: MockAdapter;
+  const msg = (id: string, sid: string, over: Record<string, unknown> = {}) =>
+    raw(id, { type: "new_message", session_id: sid, ...over });
+
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    mock = new MockAdapter(http);
+  });
+  afterEach(() => mock.restore());
+
+  it("a refresh cannot undo a receipt the server hasn't confirmed", async () => {
+    mock.onGet("/api/notifications").reply(200, { count: 1, items: [msg("a1", "s1")] });
+    mock.onPost("/api/notifications/mark-session-read/s1").networkError();
+
+    const store = useNotificationsStore();
+    await store.refresh();
+    await store.markSessionRead("s1");
+    expect(store.unreadBySession).toEqual({});
+
+    // The poll re-reads a server that never got the receipt.
+    await store.refresh();
+
+    expect(store.unreadBySession).toEqual({});
+    expect(store.isPendingRead("s1")).toBe(true);
+  });
+
+  it("a message that arrives AFTER the receipt still badges", async () => {
+    // Suppressing by session id would silence the very thing the badge is for.
+    // The tombstone records the ids that were unread at receipt time, so a new
+    // row — with an id nobody has seen — is unaffected.
+    mock.onGet("/api/notifications").reply(200, { count: 1, items: [msg("a1", "s1")] });
+    mock.onPost("/api/notifications/mark-session-read/s1").networkError();
+
+    const store = useNotificationsStore();
+    await store.refresh();
+    await store.markSessionRead("s1");
+
+    store.ingestPush(msg("a2", "s1"));
+
+    expect(store.unreadBySession).toEqual({ s1: 1 });
+  });
+
+  it("retries the receipt, and forgets it once it lands", async () => {
+    mock.onGet("/api/notifications").reply(200, { count: 1, items: [msg("a1", "s1")] });
+    mock.onPost("/api/notifications/mark-session-read/s1").networkError();
+    const store = useNotificationsStore();
+    await store.refresh();
+    await store.markSessionRead("s1");
+    expect(store.isPendingRead("s1")).toBe(true);
+
+    mock.onPost("/api/notifications/mark-session-read/s1").reply(200, {});
+    await store.flushReadReceipts();
+
+    expect(store.isPendingRead("s1")).toBe(false);
+  });
+
+  it("stops retrying a session the server says is gone", async () => {
+    // 404 means the row was purged: there is nothing to clear and no number of
+    // retries will change that.
+    mock.onGet("/api/notifications").reply(200, { count: 1, items: [msg("a1", "s1")] });
+    mock.onPost("/api/notifications/mark-session-read/s1").reply(404);
+
+    const store = useNotificationsStore();
+    await store.refresh();
+    await store.markSessionRead("s1");
+
+    expect(store.isPendingRead("s1")).toBe(false);
+  });
+
+  it("drops the tombstone once the server agrees", async () => {
+    mock.onGet("/api/notifications").reply(200, { count: 1, items: [msg("a1", "s1")] });
+    mock.onPost("/api/notifications/mark-session-read/s1").networkError();
+    const store = useNotificationsStore();
+    await store.refresh();
+    await store.markSessionRead("s1");
+    expect(store.isPendingRead("s1")).toBe(true);
+
+    // A later refresh shows nothing unread for s1 — someone (the desktop, a
+    // retry that raced) cleared it. The tombstone has done its job.
+    mock.resetHandlers();
+    mock.onGet("/api/notifications").reply(200, { count: 0, items: [] });
+    await store.refresh();
+
+    expect(store.isPendingRead("s1")).toBe(false);
   });
 });
 

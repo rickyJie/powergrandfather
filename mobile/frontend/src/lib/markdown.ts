@@ -160,12 +160,90 @@ function buildMd(hl: HL): MD {
 }
 
 let hookInstalled = false;
+
+export interface FileLinkTarget {
+  path: string;
+  line: number | null;
+}
+
+const APP_ROUTE_RE = /^\/(?:api|m|s|notifications)(?:\/|$)/;
+const FILE_NAME_RE = /(?:^|\/)(?:README|LICENSE|Makefile|Dockerfile|AGENTS\.md)$/i;
+
+/** Turn a markdown href into a local preview target when it clearly names a
+ * file. Web/app links stay ordinary links; absolute, ./, ../ and file-like
+ * relative paths become in-app previews. A trailing `:line[:column]` or
+ * `#Lline` is display metadata and is removed before calling the backend. */
+export function fileTargetFromHref(href: string): FileLinkTarget | null {
+  let value = (href || "").trim();
+  if (!value || value.startsWith("#")) return null;
+
+  // Parse this while the query is still encoded. Decoding the entire href
+  // first would turn an encoded `&` in a valid filename into a query separator.
+  if (value.startsWith("/api/files/preview?")) {
+    const query = value.slice(value.indexOf("?") + 1).split("#", 1)[0];
+    const path = new URLSearchParams(query).get("path");
+    return path ? fileTargetFromHref(path) : null;
+  }
+
+  try {
+    value = decodeURIComponent(value);
+  } catch {
+    // A malformed escape is not a safe preview target. Leave it to the normal
+    // browser link behaviour rather than guessing a filesystem path.
+    return null;
+  }
+
+  if (/^file:\/\//i.test(value)) {
+    try {
+      value = new URL(value).pathname;
+    } catch {
+      return null;
+    }
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(value)) {
+    return null;
+  }
+
+  let line: number | null = null;
+  const hashLine = value.match(/#L(\d+)(?:C\d+)?$/i);
+  if (hashLine) {
+    line = Number(hashLine[1]);
+    value = value.slice(0, -hashLine[0].length);
+  } else {
+    value = value.split("#", 1)[0];
+  }
+  value = value.split("?", 1)[0];
+
+  const suffix = value.match(/:(\d+)(?::\d+)?$/);
+  if (suffix) {
+    line = Number(suffix[1]);
+    value = value.slice(0, -suffix[0].length);
+  }
+
+  if (!value || APP_ROUTE_RE.test(value)) return null;
+  const isExplicitPath = /^(?:\/|\.\.?\/|~\/)/.test(value);
+  const isFileLikeRelative =
+    !value.startsWith("/") &&
+    (FILE_NAME_RE.test(value) || /(?:^|\/)[^/]+\.[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value));
+  if (!isExplicitPath && !isFileLikeRelative) return null;
+
+  return { path: value, line };
+}
+
 function installLinkHook() {
   if (hookInstalled) return;
   hookInstalled = true;
-  // Open every link in a new tab, severing the opener.
+  // External links open in a new tab. Local file links are annotated for the
+  // delegated click handler in MessageBubble and stay inside the app.
   DOMPurify.addHook("afterSanitizeAttributes", (node) => {
     if (node.tagName === "A") {
+      const target = fileTargetFromHref(node.getAttribute("href") || "");
+      if (target) {
+        node.setAttribute("data-file-path", target.path);
+        if (target.line) node.setAttribute("data-file-line", String(target.line));
+        node.removeAttribute("target");
+        node.removeAttribute("rel");
+        return;
+      }
       node.setAttribute("target", "_blank");
       node.setAttribute("rel", "noopener noreferrer");
     }
@@ -184,7 +262,9 @@ export async function renderMarkdown(text: string): Promise<string> {
   if (!md) md = buildMd(hl);
   const raw = md.render(text ?? "");
   // Keep Shiki's inline styles + CSS custom props (--shiki-dark*) intact.
-  return DOMPurify.sanitize(raw, { ADD_ATTR: ["style", "class"] });
+  return DOMPurify.sanitize(raw, {
+    ADD_ATTR: ["style", "class", "data-file-path", "data-file-line"],
+  });
 }
 
 /** Warm the highlighter ahead of first render (e.g. on chat mount). */

@@ -54,6 +54,8 @@ const emit = defineEmits<{
   (e: "loadOlder"): void;
   /** Page back far enough that the event at `index` is loaded. */
   (e: "loadUntil", index: number): void;
+  /** Open a local file link without leaving the mobile chat. */
+  (e: "previewFile", target: { path: string; line: number | null }): void;
 }>();
 
 const scrollEl = ref<HTMLElement | null>(null);
@@ -703,6 +705,7 @@ onBeforeUnmount(() => {
             :ts="row.ts"
             :level="row.level"
             :is-latest="row.key === latestAssistantKey"
+            @preview-file="emit('previewFile', $event)"
           />
           <ToolUseBubble
             v-else

@@ -243,6 +243,185 @@ async def test_hook_and_jsonl_report_of_one_turn_collapse_to_one_notification(se
         assert "2 new messages" in rows[0].title
 
 
+async def test_textless_end_turn_does_not_consume_the_turn_s_only_repair(setup):
+    """A turn can emit MORE THAN ONE `end_turn` record, and the first has no text.
+
+    Measured on a real transcript 2026-09-03: 18 MESSAGE_ASSISTANT_DONE events,
+    6 of them with `assistant_text=None`. Every one of those is a thinking-only
+    assistant message that claude writes with `stop_reason=end_turn` and no
+    `type=text` block, ~15s ahead of the record carrying the actual reply. They
+    only appear on turns that ran tools, which is exactly the set of turns whose
+    notification showed the PREVIOUS turn's text.
+
+    The empty one used to consume the pairing: it satisfied the cross-source
+    branch (flipping the state to "both"), then returned immediately from
+    `_absorb_duplicate_assistant_done` because it had nothing to write — and the
+    record that DID carry the reply arrived ~1s later, by then a same-source
+    repeat inside the 2s window, and was dropped. The body the hook invented
+    from `Session.last_assistant_msg` therefore survived as the final answer.
+
+    So: a payload with no text may not stand in for the turn's content, and one
+    that HAS text must be able to correct the body no matter which dedup branch
+    the counting logic takes.
+    """
+    _bus, sm, es, _ = setup
+    async with sm() as db:
+        db.add(Session(
+            id="csm-think", cwd="/tmp", type=SessionType.INTERACTIVE,
+            status=SessionStatus.RUNNING, external_session_id="claude-think",
+            # What the Stop hook's transcript read returns before the reply is
+            # flushed: the preamble text this turn printed before its tools ran.
+            last_assistant_msg="preamble printed BEFORE the tools ran",
+        ))
+        await db.commit()
+
+    # 1) Stop hook — instant, no text of its own.
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC), session_id="claude-think", project_path="/tmp",
+        payload={"hook_event_name": "Stop", "csm_session_id": "csm-think"},
+    ))
+    # 2) JSONL, one poll later: the thinking-only end_turn record.
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC), session_id="claude-think", project_path="/tmp",
+        payload={"model": "claude-opus", "assistant_text": None},
+    ))
+    # 3) JSONL, same poll: the record that actually carries the reply.
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC), session_id="claude-think", project_path="/tmp",
+        payload={"model": "claude-opus", "assistant_text": "THE REAL ANSWER"},
+    ))
+
+    async with sm() as db:
+        rows = (await db.execute(select(Notification))).scalars().all()
+        assert len(rows) == 1, "still one turn, still one notification"
+        assert "THE REAL ANSWER" in (rows[0].body or ""), (
+            f"body kept the pre-tool preamble: {rows[0].body!r}"
+        )
+        # And the session row must carry the same authoritative text — the
+        # drawer preview reads it.
+        assert "THE REAL ANSWER" in ((await db.get(Session, "csm-think")).last_assistant_msg or "")
+
+
+async def test_the_stop_hook_alone_never_invents_a_body(setup):
+    """No preview beats the previous turn's preview.
+
+    The hook fires before claude has flushed the reply, so it has no words of
+    its own and `Session.last_assistant_msg` still holds the turn before. The
+    JSONL record fills the body 3-5s later — but the phone's tray poll runs
+    every 20s and dedupes on notification id, so whatever it happens to
+    snapshot inside those seconds is what the user reads, permanently. An empty
+    body renders as a bare "1 new message"; a wrong one renders as an answer.
+    """
+    _bus, sm, es, _ = setup
+    async with sm() as db:
+        db.add(Session(
+            id="csm-nohook", cwd="/tmp", type=SessionType.INTERACTIVE,
+            status=SessionStatus.RUNNING, external_session_id="claude-nohook",
+            last_assistant_msg="the PREVIOUS turn's reply",
+        ))
+        await db.commit()
+
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC), session_id="claude-nohook", project_path="/tmp",
+        payload={"hook_event_name": "Stop", "csm_session_id": "csm-nohook"},
+    ))
+
+    async with sm() as db:
+        rows = (await db.execute(select(Notification))).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].title == "1 new message"
+        assert rows[0].body is None, f"hook invented a body: {rows[0].body!r}"
+
+    # …and the JSONL record still fills it in.
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC), session_id="claude-nohook", project_path="/tmp",
+        payload={"model": "claude-opus", "assistant_text": "the reply, at last"},
+    ))
+    async with sm() as db:
+        rows = (await db.execute(select(Notification))).scalars().all()
+        assert len(rows) == 1
+        assert "at last" in (rows[0].body or "")
+
+
+async def test_a_wordless_jsonl_record_is_corrected_by_the_one_that_follows(setup):
+    """Same turn, both reports from the JSONL, no hook involved.
+
+    The cross-source branch can't help here — both are `jsonl` — so the second
+    lands in the 2s same-source window instead. That window suppresses the
+    COUNT, which is right; it used to suppress the words too, which left the
+    body on the fallback the wordless record had used.
+    """
+    _bus, sm, es, _ = setup
+    async with sm() as db:
+        db.add(Session(
+            id="csm-jj", cwd="/tmp", type=SessionType.INTERACTIVE,
+            status=SessionStatus.RUNNING, external_session_id="claude-jj",
+            last_assistant_msg="stale, from the turn before",
+        ))
+        await db.commit()
+
+    for text in (None, "the reply this turn actually produced"):
+        await es.emit(Event(
+            type=EventType.MESSAGE_ASSISTANT_DONE,
+            ts=datetime.now(UTC), session_id="claude-jj", project_path="/tmp",
+            payload={"model": "claude-opus", "assistant_text": text},
+        ))
+
+    async with sm() as db:
+        rows = (await db.execute(select(Notification))).scalars().all()
+        assert len(rows) == 1, "one turn, one notification"
+        assert "actually produced" in (rows[0].body or ""), (
+            f"the 2s window ate the only copy of the words: {rows[0].body!r}"
+        )
+
+
+async def test_lark_gets_the_turn_once_and_with_words_in_it(setup):
+    """Lark is one-shot: no edits, no second chance.
+
+    The in-app push can go out bodyless and be corrected — the bell and the
+    phone both re-render by notification id. A Lark card cannot, so it is held
+    until the row actually has words, and the repair that fills them is what
+    sends it. The repair stays in-app-only in the other direction (a body being
+    replaced), which is the duplicate delivery the guard was written for.
+    """
+    bus, sm, es, _ = setup
+    sent: list[dict] = []
+
+    class _FakeLark:
+        async def send(self, payload: dict) -> None:
+            sent.append(payload)
+
+    bus._lark = _FakeLark()
+    async with sm() as db:
+        db.add(Session(
+            id="csm-lark", cwd="/tmp", type=SessionType.INTERACTIVE,
+            status=SessionStatus.RUNNING, external_session_id="claude-lark",
+            last_assistant_msg="the turn BEFORE this one",
+        ))
+        await db.commit()
+
+    await es.emit(Event(  # hook: no words yet
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC), session_id="claude-lark", project_path="/tmp",
+        payload={"hook_event_name": "Stop", "csm_session_id": "csm-lark"},
+    ))
+    await es.emit(Event(  # JSONL: the words
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC), session_id="claude-lark", project_path="/tmp",
+        payload={"model": "claude-opus", "assistant_text": "what it actually said"},
+    ))
+    # Fire-and-forget by design — let the queued tasks run.
+    await bus.stop()
+
+    assert len(sent) == 1, f"one turn, one Lark card: {[s.get('body') for s in sent]}"
+    assert "actually said" in (sent[0].get("body") or "")
+
+
 async def test_unread_by_session_is_exact_and_ignores_other_notification_types(setup):
     bus, sm, _es, _sink = setup
     now = datetime.now(UTC).replace(tzinfo=None)

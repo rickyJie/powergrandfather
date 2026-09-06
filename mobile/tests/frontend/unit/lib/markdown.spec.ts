@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { renderMarkdown } from "@/lib/markdown";
+import { fileTargetFromHref, renderMarkdown } from "@/lib/markdown";
 
 describe("renderMarkdown", () => {
   it("renders headings, lists and inline code", async () => {
@@ -41,5 +41,22 @@ describe("renderMarkdown", () => {
     const html = await renderMarkdown("[site](https://example.com)");
     expect(html).toContain('target="_blank"');
     expect(html).toContain("noopener");
+  });
+
+  it("marks local file links for in-app preview and removes line suffixes", async () => {
+    const html = await renderMarkdown("[app.py](/repo/src/app.py:42)");
+
+    expect(html).toContain('data-file-path="/repo/src/app.py"');
+    expect(html).toContain('data-file-line="42"');
+    expect(html).not.toContain('target="_blank"');
+  });
+
+  it("recognises relative and existing backend preview links, but not app routes", () => {
+    expect(fileTargetFromHref("src/main.ts#L9")).toEqual({ path: "src/main.ts", line: 9 });
+    expect(
+      fileTargetFromHref("/api/files/preview?path=%2Frepo%2FREADME.md&session_id=s1"),
+    ).toEqual({ path: "/repo/README.md", line: null });
+    expect(fileTargetFromHref("/s/session-id")).toBeNull();
+    expect(fileTargetFromHref("https://example.com/report.md")).toBeNull();
   });
 });

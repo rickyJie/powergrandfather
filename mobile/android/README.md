@@ -144,8 +144,9 @@ mismatch warning). Run `gradle lintRelease` separately if you want the report.
 6. Back gesture from the WebView returns to the dashboard.
 7. Any time: **断开连接** stops the foreground tunnel service.
 
-The dashboard also polls `/api/notifications/unread-summary` every 60s
-through the tunnel and paints a red badge on the **通知** card.
+The app polls unread notifications through the tunnel every 10s for Android
+tray delivery. While the WebView is open, the mobile SPA uses a reconnecting
+WebSocket with a 15s polling fallback.
 
 If your CSM backend has `settings.access_token` set, the token is
 appended to the first WebView load (`?token=...`) so the SPA's client
@@ -227,7 +228,8 @@ this pass — configuration now lives inline on the dashboard.
   The published APK carries `CN=rickyJie, O=PowerGrandFather`; a fallback build
   is a different key, and Android refuses an update across keys — uninstall
   first when switching between them.
-- **Real push notifications**: badge polls the tunnel every 60s.
+- **Real push notifications**: Android tray delivery still polls the tunnel
+  every 10s; it does not use FCM.
 - **Doze whitelisting UX**: users on MIUI/ColorOS should manually
   whitelist PGF Connector in system battery settings.
 - **Automated UI tests**: relies on manual verification.
@@ -239,7 +241,7 @@ this pass — configuration now lives inline on the dashboard.
 | Status stuck on "正在连接" | SSH auth failed, host unreachable, wrong port | Check `adb logcat --pid=$(adb shell pidof com.csm.mobile.debug)` — sshj logs the exception |
 | Snackbar "隧道未就绪" when tapping a shortcut | Tunnel not connected yet | Wait for pill to turn green |
 | WebView blank / `ERR_CONNECTION_REFUSED` | Tunnel dropped between navigation | Pull-to-refresh; pill will reflect state |
-| Badge on 通知 always 0 | 60s poll not yet fired, or CSM has no unread items | Wait a minute, or verify CSM has unread notifications |
+| Android tray alert is missing | 10s poll not yet fired, notifications are disabled, or CSM has no unread items | Wait 10s, check Android notification permission, then verify CSM has unread notifications |
 | Service dies after minutes | Battery optimizer killed the process | Whitelist PGF Connector in system battery settings |
 | WebView shows "invalid or missing CSM access token" | Backend has token set, form was empty | Fill the "PGF Access Token" field and 保存并连接 again |
 

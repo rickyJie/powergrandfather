@@ -1,4 +1,4 @@
-import type { IDisposable, Terminal } from '@xterm/xterm'
+import type { IBufferLine, IDisposable, Terminal } from '@xterm/xterm'
 import { filesApi } from '../api/files'
 import { isOssConfigured, S3_URI_RE } from '../lib/ossLink'
 
@@ -87,14 +87,19 @@ export function attachXtermFileLinks(term: Terminal, sid?: string | null): IDisp
     }))
   }
   // Only when the server actually has an OSS host — otherwise the redirect
-  // endpoint 503s and the underline in the terminal is a lie. Terminals are
-  // created after boot, so the gate is settled by the time this runs; if it
-  // somehow is not, the URI stays plain text, which is the old behaviour.
-  if (isOssConfigured()) {
-    disposables.push(registerMatcher(term, S3_URI_RE, (match) => {
-      window.open(filesApi.ossRedirectUrl(match), '_blank', 'noopener,noreferrer')
-    }))
-  }
+  // endpoint 503s and the underline in the terminal is a lie.
+  //
+  // The gate is checked PER HOVER, not here. It used to wrap this `push`, and
+  // that made a boolean read at one instant decide a terminal's behaviour for
+  // its whole life: `main.ts` fires `/api/version` unawaited after mount, so a
+  // terminal attached before the answer landed — or on a page load where that
+  // one request was among the ones the SSH tunnel silently drops (see the
+  // keep-alive note in CLAUDE.md) — carried no s3 matcher at all, with a full
+  // page reload as the only cure. Reading it inside `provideLinks` costs one
+  // boolean per hovered row and self-heals the moment the gate opens.
+  disposables.push(registerMatcher(term, S3_URI_RE, (match) => {
+    window.open(filesApi.ossRedirectUrl(match), '_blank', 'noopener,noreferrer')
+  }, isOssConfigured))
   // Plain http(s) links — open the absolute URL directly.
   disposables.push(registerMatcher(term, HTTP_URL_RE, (match) => {
     window.open(match, '_blank', 'noopener,noreferrer')
@@ -108,23 +113,70 @@ export function attachXtermFileLinks(term: Terminal, sid?: string | null): IDisp
   }
 }
 
+/**
+ * Read a buffer line as its text PLUS a code-unit → cell-column map.
+ *
+ * `translateToString()` on its own is not enough to build an `ILink.range`:
+ * the string is indexed in JS code units while a range is measured in CELLS,
+ * and one CJK glyph is a single code unit occupying TWO cells. Codex narrates
+ * in Chinese around the paths it prints (`• 收到目标路径。…到 s3://…/temp/`),
+ * so a range built from `match.index` landed up to a dozen columns LEFT of the
+ * text it was meant to underline: hovering the URI did nothing, and hovering
+ * the prose beside it lit up the link. Claude's ASCII-only tool output hid
+ * this — there the two indexes happen to coincide.
+ *
+ * Widths come from the buffer's own cells rather than a local wcwidth table on
+ * purpose: those cells ARE what the renderer laid out, so they cannot disagree
+ * with what the user is pointing at. A wide glyph's trailing cell reports
+ * width 0 and starts no new character; a combining mark rides in its base
+ * char's cell, which is why one cell can contribute several code units.
+ *
+ * Deliberately NOT cached across calls: codex repaints a row in place many
+ * times a second, so a map keyed by row number would go stale immediately and
+ * hand back ranges for text that is no longer there.
+ */
+function readLine(line: IBufferLine): { text: string; cols: number[] } {
+  let text = ''
+  // cols[i] = 1-based cell column of text[i], with one extra entry past the
+  // end so a match's last column is `cols[matchEnd] - 1` even when the match
+  // runs to the edge of the line.
+  const cols: number[] = []
+  const scratch = line.getCell(0)
+  for (let x = 0; x < line.length; x++) {
+    const cell = line.getCell(x, scratch)
+    if (!cell || cell.getWidth() === 0) continue
+    const chars = cell.getChars() || ' '
+    for (let k = 0; k < chars.length; k++) cols.push(x + 1)
+    text += chars
+  }
+  cols.push(line.length + 1)
+  // Match `translateToString(true)`, which trims the right edge — otherwise
+  // every matcher would scan the full-width run of blanks codex leaves behind.
+  let end = text.length
+  while (end > 0 && text.charCodeAt(end - 1) === 32) end--
+  return { text: text.slice(0, end), cols }
+}
+
 function registerMatcher(
   term: Terminal,
   re: RegExp,
   onClick: (match: string) => void,
+  enabled?: () => boolean,
 ): IDisposable {
   const provider: AnyLinkProvider = {
     provideLinks(y, callback) {
+      if (enabled && !enabled()) { callback(undefined); return }
       const line = term.buffer.active.getLine(y - 1)
       if (!line) { callback(undefined); return }
-      const text = line.translateToString(true)
+      const { text, cols } = readLine(line)
       // Fresh regex per call — global flag carries `lastIndex` state.
       const localRe = new RegExp(re.source, re.flags)
       const links: unknown[] = []
       let m: RegExpExecArray | null
       while ((m = localRe.exec(text)) !== null) {
-        const startCol = m.index + 1  // xterm ranges are 1-indexed
-        const endCol = m.index + m[0].length
+        const startCol = cols[m.index]              // xterm ranges are 1-indexed
+        const endCol = cols[m.index + m[0].length] - 1
+        if (startCol === undefined || !(endCol >= startCol)) continue
         links.push({
           range: {
             start: { x: startCol, y },

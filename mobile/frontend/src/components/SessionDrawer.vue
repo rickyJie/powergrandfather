@@ -9,6 +9,7 @@ import { useUiStore, haptic } from "@/stores/ui";
 import { sessionsApi, type SessionRow } from "@/api/sessions";
 import NewSessionModal from "@/components/NewSessionModal.vue";
 import UsageCard from "@/components/UsageCard.vue";
+import { displaySessionTitle } from "@/lib/sessionTitle";
 
 // Session list, rendered as the slide-in drawer of the chat-first shell.
 // Rich rows: a live pulse + current tool, the last assistant line as a preview,
@@ -97,6 +98,14 @@ function preview(s: SessionRow): string {
   return t.length > 80 ? t.slice(0, 80) + "…" : t;
 }
 
+function fullTitle(s: SessionRow): string {
+  return s.title?.trim() || s.cwd.split("/").pop() || s.id.slice(0, 8);
+}
+
+function visibleTitle(s: SessionRow): string {
+  return displaySessionTitle(s, fullTitle(s));
+}
+
 function relTime(iso: string | null): string {
   if (!iso) return "";
   const diff = Date.now() - new Date(iso).getTime();
@@ -116,16 +125,25 @@ function relTime(iso: string | null): string {
 //   chat.unread — live events on the socket this client owns.
 //   unread_count— server-side, bumped by permission prompts.
 function unread(s: SessionRow): number {
+  // A session read locally whose receipt hasn't been confirmed: hold the
+  // SERVER-side counter at zero. `unreadBySession` filters notifications one
+  // id at a time — so a message arriving AFTER the receipt still badges — but
+  // `unread_count` is a bare integer with nothing to match on, and the row
+  // push would otherwise reinstate the dot on a chat you have already read.
+  const serverCount = notifStore.isPendingRead(s.id) ? 0 : (s.unread_count ?? 0);
   return Math.max(
     notifStore.unreadBySession[s.id] ?? 0,
     chat.unread[s.id] ?? 0,
-    s.unread_count ?? 0
+    serverCount
   );
 }
 
+// Navigate, and ONLY navigate. Setting a store field here as well is what made
+// one tap run ChatView.boot() three times — the view treated that field as a
+// second source of "which session is open" and wrote the route back into it.
+// The route is the answer; ChatView remembers it for the next cold start.
 function open(row: SessionRow) {
   haptic(8);
-  ui.setActive(row.id);
   ui.closeDrawer();
   router.push(`/s/${row.id}`);
 }
@@ -162,12 +180,53 @@ async function swipeStop(row: SessionRow) {
 }
 
 function onCreated(sid: string) {
-  ui.setActive(sid);
   ui.closeDrawer();
   router.push(`/s/${sid}`);
 }
 
-onMounted(() => store.refresh());
+// One fetch, for the cold case. This used to be the ONLY thing that ever
+// populated the list: the drawer lives inside a `van-popup`, whose
+// `useLazyRender` keeps the content mounted after the first open and whose
+// `destroyOnClose` is false — so `onMounted` fired once per app launch and the
+// statuses, tool labels and previews on screen were frozen from that moment.
+// Live updates now arrive on `/api/sessions/events` (App.vue owns the socket).
+onMounted(() => {
+  if (!store.items.length) store.refresh();
+});
+
+/**
+ * Refetch the list on demand.
+ *
+ * Everything above is fetch-once-then-listen: the cold fetch runs at most
+ * once per app launch, and from there the drawer is only as current as the
+ * app-level `/api/sessions/events` socket. When that socket is not delivering
+ * — the tunnel dropped it, or the backend process predates the route (a
+ * restart behind the frontend build) — nothing on this screen can recover,
+ * because `onMounted` has already fired for the life of the app.
+ *
+ * Exposed as a header button AND a pull gesture on purpose. The state this
+ * exists to escape is a drawer showing a single row, and a pull affordance
+ * has nothing to hint at itself with when there is barely a list to pull.
+ */
+const refreshing = ref(false);
+
+async function doRefresh() {
+  if (refreshing.value) return;
+  refreshing.value = true;
+  haptic();
+  // Unread badges are sourced from the notifications store, not from the
+  // session rows alone, so refreshing one without the other leaves a visibly
+  // half-updated drawer. `allSettled` because the two report failure
+  // differently — `sessions.refresh()` records `store.error` and resolves,
+  // `notifications.refresh()` rejects — and one failing must not skip the
+  // other or leave `refreshing` stuck true.
+  await Promise.allSettled([store.refresh(), notifStore.refresh()]);
+  refreshing.value = false;
+  // Only the session list is worth interrupting for: it's what was asked
+  // for. Stale badges after a partial failure correct themselves on the next
+  // notification push or 15s poll fallback.
+  if (store.error) showToast({ message: "Refresh failed", type: "fail" });
+}
 
 // History rows aren't fetched until you ask for them — see the store. The
 // drawer opens showing only live sessions, which is all that's on screen.
@@ -185,6 +244,15 @@ async function toggleHistory() {
            then makes you hunt for it. The per-row badge below carries the
            same new_message notifications, on the session they belong to. -->
       <div class="head-actions">
+        <button
+          class="icon-btn"
+          :class="{ spinning: refreshing }"
+          aria-label="Refresh"
+          :disabled="refreshing"
+          @click="doRefresh"
+        >
+          <van-icon name="replay" size="18" />
+        </button>
         <button class="icon-btn" aria-label="Close" @click="ui.closeDrawer()">
           <van-icon name="cross" size="20" />
         </button>
@@ -201,73 +269,46 @@ async function toggleHistory() {
     </div>
 
     <div class="list">
-      <div v-if="store.loading && !activeRows.length && !historyRows.length" class="state">
-        <van-loading />
-      </div>
-      <van-empty
-        v-else-if="!activeRows.length && !historyRows.length"
-        description="No sessions"
-      />
-
-      <template v-else>
-        <!-- Active: what the backend is running right now. -->
-        <div v-if="activeRows.length" class="sec-label">Active · {{ activeRows.length }}</div>
-        <p v-else class="sec-empty">No live sessions.</p>
-        <van-swipe-cell v-for="row in activeRows" :key="row.id">
-          <div class="row" @click="open(row)">
-            <span class="dot" :class="dotClass(row)" />
-            <div class="row-body">
-              <div class="row-top">
-                <span class="row-title">
-                  {{ row.title || row.cwd.split("/").pop() || row.id.slice(0, 8) }}
-                </span>
-                <span class="row-time">{{ relTime(row.last_activity_ts) }}</span>
-              </div>
-              <div class="row-sub">
-                <span v-if="row.current_tool" class="tool mono">{{ row.current_tool }}</span>
-                <span v-else-if="preview(row)" class="prev">{{ preview(row) }}</span>
-                <span v-else class="cwd mono">{{ row.cwd }}</span>
-              </div>
-            </div>
-            <span v-if="unread(row) > 0" class="badge">{{ unread(row) }}</span>
-          </div>
-          <template #right>
-            <div class="swipe-actions">
-              <button class="sw archive" @click.stop="swipeArchive(row)">
-                {{ row.archived_at ? "Unarch" : "Archive" }}
-              </button>
-              <button class="sw stop" @click.stop="swipeStop(row)">Stop</button>
-            </div>
-          </template>
-        </van-swipe-cell>
-
-        <!-- History: ended / archived sessions, collapsed by default. -->
-        <button
-          v-if="historyRows.length"
-          class="sec-toggle"
-          @click="toggleHistory"
+      <!-- `model-value` is the LOCAL flag, not `store.loading`: the latter is
+           also true during the cold fetch, which would drop the pull head on
+           screen at mount for a refresh nobody asked for. -->
+      <van-pull-refresh :model-value="refreshing" @refresh="doRefresh">
+        <div v-if="store.loading && !activeRows.length && !historyRows.length" class="state">
+          <van-loading />
+        </div>
+        <!-- A failed fetch used to render as "No sessions" — an answer, not a
+             failure, and the wrong one on a phone whose link just blipped. -->
+        <div
+          v-else-if="store.error && !activeRows.length && !historyRows.length"
+          class="state"
         >
-          <span>History · {{ historyRows.length }}</span>
-          <van-icon :name="showHistory ? 'arrow-up' : 'arrow-down'" />
-        </button>
-        <template v-if="showHistory">
-          <!-- History is fetched on first expand, so show progress instead of
-               an empty section that reads as "no history". -->
-          <div v-if="store.loadingMore && !historyRows.length" class="state">
-            <van-loading size="18" />
-          </div>
-          <van-swipe-cell v-for="row in historyRows" :key="row.id">
-            <div class="row is-history" @click="open(row)">
+          <p class="state-msg">Couldn't load sessions.</p>
+          <van-button size="small" :loading="refreshing" @click="doRefresh">
+            Retry
+          </van-button>
+        </div>
+        <van-empty
+          v-else-if="!activeRows.length && !historyRows.length"
+          description="No sessions"
+        />
+
+        <template v-else>
+          <!-- Active: what the backend is running right now. -->
+          <div v-if="activeRows.length" class="sec-label">Active · {{ activeRows.length }}</div>
+          <p v-else class="sec-empty">No live sessions.</p>
+          <van-swipe-cell v-for="row in activeRows" :key="row.id">
+            <div class="row" @click="open(row)">
               <span class="dot" :class="dotClass(row)" />
               <div class="row-body">
                 <div class="row-top">
-                  <span class="row-title">
-                    {{ row.title || row.cwd.split("/").pop() || row.id.slice(0, 8) }}
+                  <span class="row-title" :title="fullTitle(row)">
+                    {{ visibleTitle(row) }}
                   </span>
                   <span class="row-time">{{ relTime(row.last_activity_ts) }}</span>
                 </div>
                 <div class="row-sub">
-                  <span v-if="preview(row)" class="prev">{{ preview(row) }}</span>
+                  <span v-if="row.current_tool" class="tool mono">{{ row.current_tool }}</span>
+                  <span v-else-if="preview(row)" class="prev">{{ preview(row) }}</span>
                   <span v-else class="cwd mono">{{ row.cwd }}</span>
                 </div>
               </div>
@@ -278,11 +319,54 @@ async function toggleHistory() {
                 <button class="sw archive" @click.stop="swipeArchive(row)">
                   {{ row.archived_at ? "Unarch" : "Archive" }}
                 </button>
+                <button class="sw stop" @click.stop="swipeStop(row)">Stop</button>
               </div>
             </template>
           </van-swipe-cell>
+
+          <!-- History: ended / archived sessions, collapsed by default. -->
+          <button
+            v-if="historyRows.length"
+            class="sec-toggle"
+            @click="toggleHistory"
+          >
+            <span>History · {{ historyRows.length }}</span>
+            <van-icon :name="showHistory ? 'arrow-up' : 'arrow-down'" />
+          </button>
+          <template v-if="showHistory">
+            <!-- History is fetched on first expand, so show progress instead of
+                 an empty section that reads as "no history". -->
+            <div v-if="store.loadingMore && !historyRows.length" class="state">
+              <van-loading size="18" />
+            </div>
+            <van-swipe-cell v-for="row in historyRows" :key="row.id">
+              <div class="row is-history" @click="open(row)">
+                <span class="dot" :class="dotClass(row)" />
+                <div class="row-body">
+                  <div class="row-top">
+                    <span class="row-title" :title="fullTitle(row)">
+                      {{ visibleTitle(row) }}
+                    </span>
+                    <span class="row-time">{{ relTime(row.last_activity_ts) }}</span>
+                  </div>
+                  <div class="row-sub">
+                    <span v-if="preview(row)" class="prev">{{ preview(row) }}</span>
+                    <span v-else class="cwd mono">{{ row.cwd }}</span>
+                  </div>
+                </div>
+                <span v-if="unread(row) > 0" class="badge">{{ unread(row) }}</span>
+              </div>
+              <template #right>
+                <div class="swipe-actions">
+                  <button class="sw archive" @click.stop="swipeArchive(row)">
+                    {{ row.archived_at ? "Unarch" : "Archive" }}
+                  </button>
+                </div>
+              </template>
+            </van-swipe-cell>
+          </template>
         </template>
-      </template>
+      </van-pull-refresh>
     </div>
 
     <button class="new-btn" @click="showNewModal = true">
@@ -327,6 +411,28 @@ async function toggleHistory() {
 }
 .icon-btn:active {
   background: var(--accent-soft-bg);
+}
+.icon-btn[disabled] {
+  opacity: 0.6;
+}
+.icon-btn.spinning :deep(.van-icon) {
+  animation: spin 0.7s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+/* The pull gesture needs a target. Without this the PullRefresh root is only
+   as tall as its content, so on the short list this feature exists to rescue
+   there is nothing below the last row to pull on. */
+.list :deep(.van-pull-refresh) {
+  min-height: 100%;
+}
+.state-msg {
+  margin: 0 0 12px;
+  font-size: 14px;
+  color: var(--text-faint);
 }
 .filters {
   padding: 0 4px 4px;

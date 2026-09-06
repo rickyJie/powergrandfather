@@ -15,6 +15,30 @@ export interface SessionStatusEvent {
   /** Deprecated alias for external_session_id — kept for one release. */
   claude_session_id?: string;
   jsonl_path: string;
+  /** Picker the session is blocked on, from the PreToolUse hook. */
+  pending_choice?: ServerPendingChoice | null;
+}
+
+/**
+ * Pushed when the picker a session is blocked on changes.
+ *
+ * Sourced from the PreToolUse hook, NOT the transcript. An unanswered
+ * tool_use only reaches the transcript when claude flushes it, and a session
+ * on 2026-08-31 stalled that write for 40 minutes — the chat knew the session
+ * was blocked and had no options to show for the whole time. The hook fires
+ * when the picker appears.
+ */
+export interface PendingChoiceEvent {
+  type: "pending_choice";
+  pending_choice: ServerPendingChoice | null;
+  status?: string;
+}
+
+export interface ServerPendingChoice {
+  tool: string;
+  input: unknown;
+  tool_id?: string | null;
+  ts?: string;
 }
 
 export interface HistoryEvent {
@@ -33,6 +57,8 @@ export interface HistoryEvent {
    * turns while the topmost dot still looked like the start of the session.
    */
   nodes?: SessionNode[];
+  /** Picker the session is blocked on, from the PreToolUse hook. */
+  pending_choice?: ServerPendingChoice | null;
 }
 
 /** One jump-rail entry. `i` indexes the same array `HistoryEvent.offset` does. */
@@ -122,6 +148,7 @@ export type TranscriptEvent =
 
 export type WSEvent =
   | SessionStatusEvent
+  | PendingChoiceEvent
   | HistoryEvent
   | HistoryPageEvent
   | ErrorEvent
@@ -138,6 +165,9 @@ export const isTranscript = (e: WSEvent): e is TranscriptEvent =>
 
 export const isSessionStatus = (e: WSEvent): e is SessionStatusEvent =>
   e.type === "session_status";
+
+export const isPendingChoice = (e: WSEvent): e is PendingChoiceEvent =>
+  e.type === "pending_choice";
 
 export const isHistory = (e: WSEvent): e is HistoryEvent =>
   e.type === "history";

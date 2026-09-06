@@ -73,7 +73,31 @@ def build_default_registry() -> AdapterRegistry:
         from csm.backends._gemini_mock.adapter import GeminiMockAdapter
         adapters.append(GeminiMockAdapter())
 
+    adapters.extend(build_catalogue_adapters())
     return AdapterRegistry(adapters)
+
+
+def build_catalogue_adapters() -> list[CLIAdapter]:
+    """`GenericPtyAdapter` for every session-only CLI actually installed here.
+
+    Only INSTALLED entries are registered. The registry is "what you can
+    spawn"; listing a CLI you do not have would put a selectable option in the
+    New Session dialog that can only fail. Settings reads the catalogue file
+    directly instead, so uninstalled entries stay visible there — that is the
+    surface for "what else is out there", and it is a different question.
+
+    Launcher rows are skipped: a launcher decorates another adapter's argv and
+    is not an adapter itself.
+    """
+    from csm.backends.catalogue import detect_all
+    from csm.backends.generic_pty.adapter import GenericPtyAdapter
+
+    out: list[CLIAdapter] = []
+    for found in detect_all():
+        if found.spec.is_launcher or not found.installed:
+            continue
+        out.append(GenericPtyAdapter(found.spec, binary=found.path))
+    return out
 
 
 DEFAULT_AGENT_NAME = "claude"
@@ -91,6 +115,7 @@ __all__ = [
     # registry
     "AdapterRegistry",
     "build_default_registry",
+    "build_catalogue_adapters",
     "DEFAULT_AGENT_NAME",
     # resolver
     "resolve_agent",

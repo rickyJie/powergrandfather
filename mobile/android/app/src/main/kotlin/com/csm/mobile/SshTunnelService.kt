@@ -525,34 +525,93 @@ class SshTunnelService : Service() {
 
     // ---- message notification poller ----
 
+    /** What the tray currently shows for one session. */
+    private data class TrayEntry(val newestId: String, val body: String, val count: Int)
+
+    /**
+     * One tray row per SESSION, kept current — not one row per notification.
+     *
+     * The old poller held `seen: HashSet<String>` of notification ids and
+     * posted each id exactly once, ever. Two things followed from that.
+     *
+     * A session that replied five times left five rows to swipe away, none of
+     * which said how many were outstanding.
+     *
+     * And a body the backend corrected AFTER creating the row could never
+     * reach the tray, because that id had already been posted. The backend
+     * does this routinely: the `Stop` hook raises the notification the instant
+     * claude finishes, and the authoritative text only arrives with the JSONL
+     * record 3-5s later. A poll landing in those seconds captured a body that
+     * was about to be replaced, and froze it. That is the "通知滞后了一条" report
+     * — measured at 14 of 35 notifications on 2026-09-03.
+     *
+     * Keying on the session and re-posting whenever the collapsed view of it
+     * changes fixes both at once: the row is always the newest message plus a
+     * count, and a correction is simply another change. Alerting is reserved
+     * for a genuinely NEW message — i.e. the newest id changed. A body that
+     * was merely corrected updates in place and in silence, which is the whole
+     * point of `setOnlyAlertOnce` here.
+     */
     private fun startMessagePoller() {
         if (pollerStarted || !scope.isActive) return
         pollerStarted = true
         scope.launch {
-            val seen = HashSet<String>()
+            val shown = HashMap<String, TrayEntry>()
+            val seenLoose = HashSet<String>()
             var primed = false
             while (isActive) {
                 if (connected) {
                     try {
                         val items = fetchOpenNotifications()
+                        val groups = sessionGroups(items)
+                        val loose = looseNotifications(items)
                         if (!primed) {
-                            // First poll after connect: mark the existing backlog
-                            // as seen so we DON'T dump old notifications — only
-                            // alert on what arrives after the app connects.
-                            for (i in 0 until items.length()) {
-                                seen.add(items.getJSONObject(i).optString("id"))
-                            }
+                            // First poll after connect: adopt the backlog
+                            // silently. Reconnecting must not replay history.
+                            for ((sid, group) in groups) shown[sid] = entryOf(group)
+                            for (n in loose) seenLoose.add(n.optString("id"))
                             primed = true
                         } else {
-                            // Oldest-first so multiple new items post in order.
-                            for (i in items.length() - 1 downTo 0) {
-                                val n = items.getJSONObject(i)
+                            // A session that left the unread set was read
+                            // somewhere else — take its row with it, rather
+                            // than leaving one that reopens a chat already
+                            // dealt with. `setAutoCancel` only covers the tap.
+                            //
+                            // Only when the fetch saw the WHOLE unread set,
+                            // though: the endpoint is capped, and at the cap a
+                            // quiet session simply falls off the end of the
+                            // page. Cancelling then would clear a row that is
+                            // still unread, on the one occasion — a backlog —
+                            // when the user most needs it.
+                            if (items.length() < UNREAD_FETCH_LIMIT) {
+                                for (sid in shown.keys - groups.keys) {
+                                    cancelSessionNotification(sid)
+                                }
+                                shown.keys.retainAll(groups.keys)
+                            }
+                            for ((sid, group) in groups) {
+                                val entry = entryOf(group)
+                                val prev = shown[sid]
+                                shown[sid] = entry
+                                if (prev == entry) continue
+                                // In the foreground the SPA already shows it;
+                                // a tray alert would be noise. Still recorded
+                                // above so returning to it isn't a flood.
+                                if (AppForeground.isForeground) continue
+                                postSessionNotification(
+                                    sid, group,
+                                    alerting = prev == null || prev.newestId != entry.newestId,
+                                )
+                            }
+                            // Notifications with no session (port conflict,
+                            // budget, mission) have nothing to collapse onto,
+                            // so they keep the post-each-id-once behaviour.
+                            for (n in loose) {
                                 val id = n.optString("id")
-                                if (id.isNotEmpty() && seen.add(id)) {
-                                    // Only raise a system notification while the
-                                    // app is backgrounded — in foreground the SPA
-                                    // shows it in-app, a tray alert would be noise.
-                                    if (!AppForeground.isForeground) postMessageNotification(n)
+                                if (id.isNotEmpty() && seenLoose.add(id) &&
+                                    !AppForeground.isForeground
+                                ) {
+                                    postLooseNotification(n)
                                 }
                             }
                         }
@@ -565,10 +624,46 @@ class SshTunnelService : Service() {
         }
     }
 
+    /** Session-bearing notifications, keyed by sid, newest first within each. */
+    private fun sessionGroups(items: JSONArray): LinkedHashMap<String, MutableList<JSONObject>> {
+        // The endpoint returns newest-first, so index 0 of each group is the
+        // newest message — that is what the row shows.
+        val out = LinkedHashMap<String, MutableList<JSONObject>>()
+        for (i in 0 until items.length()) {
+            val n = items.optJSONObject(i) ?: continue
+            val sid = n.optString("session_id").takeIf { it.isNotEmpty() } ?: continue
+            out.getOrPut(sid) { mutableListOf() }.add(n)
+        }
+        return out
+    }
+
+    /** Notifications that belong to no session, oldest-first so they post in order. */
+    private fun looseNotifications(items: JSONArray): List<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        for (i in items.length() - 1 downTo 0) {
+            val n = items.optJSONObject(i) ?: continue
+            if (n.optString("session_id").isEmpty()) out.add(n)
+        }
+        return out
+    }
+
+    private fun entryOf(group: List<JSONObject>): TrayEntry {
+        val newest = group.first()
+        return TrayEntry(newest.optString("id"), newest.optString("body"), group.size)
+    }
+
+    private fun cancelSessionNotification(sid: String) {
+        try {
+            androidx.core.app.NotificationManagerCompat.from(this).cancel(sid.hashCode())
+        } catch (_: SecurityException) {
+            // POST_NOTIFICATIONS revoked at runtime — nothing to clear.
+        }
+    }
+
     private fun fetchOpenNotifications(): JSONArray {
         val profile = ConfigStore.load() ?: return JSONArray()
         val url = "http://127.0.0.1:${profile.localPort}" +
-            "/api/notifications?only_unread=true&limit=20"
+            "/api/notifications?only_unread=true&limit=$UNREAD_FETCH_LIMIT"
         val b = Request.Builder().url(url).header("X-CSM-Client", "1")
         if (profile.accessToken.isNotBlank()) b.header("x-csm-token", profile.accessToken)
         httpClient.newCall(b.build()).execute().use { resp ->
@@ -578,30 +673,78 @@ class SshTunnelService : Service() {
         }
     }
 
-    private fun postMessageNotification(n: JSONObject) {
+    /**
+     * The one row for `sid`, rebuilt from its whole unread group.
+     *
+     * `alerting=false` re-posts the same notification id with
+     * `setOnlyAlertOnce(true)`, which Android treats as an in-place content
+     * update: the row changes, nothing sounds or vibrates. That is how a body
+     * the backend corrected a few seconds after creating it reaches the phone
+     * without buzzing a second time for a message already announced.
+     */
+    private fun postSessionNotification(
+        sid: String,
+        group: List<JSONObject>,
+        alerting: Boolean,
+    ) {
         val nm = androidx.core.app.NotificationManagerCompat.from(this)
         if (!nm.areNotificationsEnabled()) return
-        val sid = n.optString("session_id").takeIf { it.isNotEmpty() }
-        val type = n.optString("type")
-        val title = n.optString("title").takeIf { it.isNotEmpty() } ?: "PowerGrandFather"
-        val text = when {
-            n.optString("body").isNotEmpty() -> n.optString("body")
-            type == "permission_prompt" -> getString(R.string.notif_needs_input)
-            else -> getString(R.string.notif_new_message)
-        }
+        val newest = group.first()
+        // The session's own name, not "1 new message" — with several agents
+        // running, which one spoke is the first thing worth knowing. The
+        // server refreshes `session_title` from the live row on every read,
+        // so a renamed session is right here too.
+        val title = newest.optJSONObject("metadata")
+            ?.optString("session_title")?.takeIf { it.isNotEmpty() }
+            ?: newest.optString("title").takeIf { it.isNotEmpty() }
+            ?: "PowerGrandFather"
+        val text = bodyOf(newest)
+        val notifId = sid.hashCode()
         val tapIntent = Intent(this, WebViewActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            if (sid != null) putExtra(WebViewActivity.EXTRA_PATH, "/s/$sid")
+            putExtra(WebViewActivity.EXTRA_PATH, "/s/$sid")
         }
-        // notifId grouped by session so a session's alerts collapse/replace.
-        val notifId = (sid ?: n.optString("id")).hashCode()
         val pi = PendingIntent.getActivity(
             this, notifId, tapIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notif = NotificationCompat.Builder(this, App.MESSAGE_CHANNEL_ID)
+        val b = NotificationCompat.Builder(this, App.MESSAGE_CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setOnlyAlertOnce(!alerting)
+        if (group.size > 1) {
+            b.setNumber(group.size)
+                .setSubText(getString(R.string.notif_unread_count, group.size))
+        }
+        try {
+            nm.notify(notifId, b.build())
+        } catch (_: SecurityException) {
+            // POST_NOTIFICATIONS revoked at runtime — silently skip.
+        }
+    }
+
+    /** A notification with no session to collapse onto — posted once, by id. */
+    private fun postLooseNotification(n: JSONObject) {
+        val nm = androidx.core.app.NotificationManagerCompat.from(this)
+        if (!nm.areNotificationsEnabled()) return
+        val notifId = n.optString("id").hashCode()
+        val tapIntent = Intent(this, WebViewActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val pi = PendingIntent.getActivity(
+            this, notifId, tapIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = bodyOf(n)
+        val notif = NotificationCompat.Builder(this, App.MESSAGE_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(n.optString("title").takeIf { it.isNotEmpty() } ?: "PowerGrandFather")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(pi)
@@ -616,10 +759,34 @@ class SshTunnelService : Service() {
         }
     }
 
+    /**
+     * Display text for one notification.
+     *
+     * An empty body is now a normal, short-lived state rather than a bug: the
+     * backend deliberately leaves it null when the `Stop` hook raises the row,
+     * because the only text available at that instant is the PREVIOUS turn's.
+     * "新消息" for a few seconds, then the real reply, is the honest sequence.
+     */
+    private fun bodyOf(n: JSONObject): String {
+        val body = n.optString("body")
+        if (body.isNotEmpty()) return body
+        return if (n.optString("type") == "permission_prompt") {
+            getString(R.string.notif_needs_input)
+        } else {
+            getString(R.string.notif_new_message)
+        }
+    }
+
     companion object {
         private const val TAG = "SshTunnelService"
         private const val NOTIF_ID = 3141
-        private const val POLL_INTERVAL_MS = 20_000L
+        // Native tray delivery has no FCM and therefore depends on this poll.
+        // Ten seconds halves the old worst-case delay while keeping the
+        // always-on tunnel to a modest six tiny unread-list requests/minute.
+        private const val POLL_INTERVAL_MS = 10_000L
+        /** Page size for the unread fetch. A full page means "there may be
+         *  more", which is why the tray only prunes rows below it. */
+        private const val UNREAD_FETCH_LIMIT = 20
         const val ACTION_STOP = "com.csm.mobile.ACTION_STOP"
         // Foreground (active cellular use): tight, fast death-detection.
         private const val KA_INTERVAL_FG = 15

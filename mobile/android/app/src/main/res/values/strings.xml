@@ -9,6 +9,7 @@
     <string name="notification_msg_channel_desc">新消息、等待输入(权限/选择)时提醒</string>
     <string name="notif_needs_input">等待你的输入(权限/选择)</string>
     <string name="notif_new_message">新消息</string>
+    <string name="notif_unread_count">%1$d 条未读</string>
     <string name="notification_title_connecting">PGF 连接中…</string>
     <string name="notification_title_connected">PGF 已就绪</string>
     <string name="notification_title_error">PGF 连接错误</string>

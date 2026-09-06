@@ -683,3 +683,111 @@ async def test_unknown_sid_retry_exhausts_after_six(app_client, monkeypatch, cap
     assert any("unknown session" in rec.getMessage() for rec in warnings), (
         f"expected an 'unknown session' WARNING; got: {[r.getMessage() for r in warnings]}"
     )
+
+
+# ---------------------------------------------------------------------------
+# pending_choice — the picker, captured from the hook rather than the transcript
+# ---------------------------------------------------------------------------
+#
+# Mobile renders chat from the JSONL transcript. Claude normally writes an
+# AskUserQuestion tool_use the moment the picker appears, but on 2026-08-31 a
+# session held the whole assistant turn — plain text included — for 40 minutes
+# and it only reached disk once the question had been answered on the desktop.
+# For those 40 minutes the phone had a session it knew was blocked and no
+# options to offer. The PreToolUse hook carries the full questions/options
+# payload and fires when the picker appears, so this path is immune to that.
+
+ASK_INPUT = {
+    "questions": [
+        {
+            "question": "Where do the samples come from?",
+            "options": [{"label": "A path"}, {"label": "Synthetic"}],
+        }
+    ]
+}
+
+
+async def _pending(sm, sid):
+    async with sm() as s:
+        return (await s.get(Session, sid)).pending_choice
+
+
+async def _pre_tool(client, sid, tool, tool_input):
+    return await client.post(
+        f"/api/hooks/{sid}",
+        json={
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": tool_input,
+        },
+    )
+
+
+async def test_pretooluse_captures_a_picker(app_client):
+    client, sm = app_client
+    sid = await _seed_session(sm)
+    assert (await _pre_tool(client, sid, "AskUserQuestion", ASK_INPUT)).status_code == 200
+
+    pc = await _pending(sm, sid)
+    assert pc is not None
+    assert pc["tool"] == "AskUserQuestion"
+    # The whole input, not a summary: the client renders the options from it.
+    assert pc["input"] == ASK_INPUT
+    assert pc["ts"]
+
+
+async def test_exit_plan_mode_is_also_a_picker(app_client):
+    client, sm = app_client
+    sid = await _seed_session(sm)
+    await _pre_tool(client, sid, "ExitPlanMode", {"plan": "do the thing"})
+    assert (await _pending(sm, sid))["tool"] == "ExitPlanMode"
+
+
+async def test_an_ordinary_tool_does_not_become_a_picker(app_client):
+    """A panel the user cannot answer is worse than no panel."""
+    client, sm = app_client
+    sid = await _seed_session(sm)
+    await _pre_tool(client, sid, "Bash", {"command": "ls"})
+    assert await _pending(sm, sid) is None
+
+
+async def test_the_next_tool_clears_the_picker(app_client):
+    """Reaching another tool means the question was answered — that is what
+    unblocked the CLI. There is no PostToolUse hook to rely on."""
+    client, sm = app_client
+    sid = await _seed_session(sm)
+    await _pre_tool(client, sid, "AskUserQuestion", ASK_INPUT)
+    await _pre_tool(client, sid, "Bash", {"command": "ls"})
+    assert await _pending(sm, sid) is None
+
+
+async def test_turn_end_clears_the_picker(app_client):
+    """Answering can also be followed by plain text and no tool at all."""
+    client, sm = app_client
+    sid = await _seed_session(sm)
+    await _pre_tool(client, sid, "AskUserQuestion", ASK_INPUT)
+    await client.post(f"/api/hooks/{sid}", json={"hook_event_name": "Stop"})
+    assert await _pending(sm, sid) is None
+
+
+async def test_typing_a_message_clears_the_picker(app_client):
+    """The CLI's own "Type something" row is a third way past a picker."""
+    client, sm = app_client
+    sid = await _seed_session(sm)
+    await _pre_tool(client, sid, "AskUserQuestion", ASK_INPUT)
+    await client.post(
+        f"/api/hooks/{sid}",
+        json={"hook_event_name": "UserPromptSubmit", "prompt": "actually, do X"},
+    )
+    assert await _pending(sm, sid) is None
+
+
+async def test_session_end_clears_the_picker(app_client):
+    client, sm = app_client
+    sid = await _seed_session(sm)
+    await _pre_tool(client, sid, "AskUserQuestion", ASK_INPUT)
+    await client.post(
+        f"/api/hooks/{sid}",
+        json={"hook_event_name": "SessionEnd", "reason": "exit"},
+    )
+    assert await _pending(sm, sid) is None

@@ -1,4 +1,4 @@
-# Known limits and deferred work (v0.9.3)
+# Known limits and deferred work (v0.10.1)
 
 This page describes the current public snapshot. It is intentionally narrower
 than a general-purpose agent platform.
@@ -22,7 +22,7 @@ than a general-purpose agent platform.
 ## Operational limits
 
 - **Public CI currently covers Ubuntu only.** macOS and Windows are not part of
-  the v0.9.3 compatibility guarantee.
+  the v0.10.1 compatibility guarantee.
 - **mypy is not run in CI.** It remains an optional development dependency.
 - **No Docker or systemd packaging.** Use `scripts/dev.sh` or
   `scripts/start.sh`.
@@ -33,7 +33,7 @@ than a general-purpose agent platform.
 ## Implemented since the original cut list
 
 Older copies of this document listed the following as deferred; they are
-present in v0.9.3: Supervisor Agent review, Lark notifications with
+present in v0.10.1: Supervisor Agent review, Lark notifications with
 do-not-disturb hours, schedule calendar, prompt parameter substitution,
 terminal WebSocket reconnection, hourly token rollups with configurable raw
 event retention, and a Prometheus-format metrics endpoint.

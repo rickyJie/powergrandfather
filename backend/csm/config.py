@@ -115,6 +115,10 @@ class Settings(BaseSettings):
     session_idle_minutes: int = 30
 
     # Session Manager
+    # SessionWatcher diff cadence. 1s is a status change the user reads as
+    # instant, and a tick that finds nothing changed sends nothing — the cost
+    # of a fast tick is one local SQLite SELECT, never a byte on the tunnel.
+    session_watch_interval_sec: float = 1.0
     ring_buffer_bytes: int = 1024 * 1024  # 1 MiB
     # Durable tail snapshots for ended-session review. Each file is named
     # `<csm-session-id>.ansi` and contains at most `ring_buffer_bytes`.

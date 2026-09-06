@@ -37,6 +37,14 @@ export function useCreateSessionForm() {
   const effectiveAgent = useEffectiveAgent(explicitAgent)
   const backend = useBackend(effectiveAgent)
 
+  // Launcher is ORTHOGONAL to agent: it wraps the same agent binary in a
+  // gateway (stepcode -> codex/claude), so the session keeps every capability.
+  // Sent as its own field rather than folded into argv because the backend has
+  // to apply the prefix AFTER the adapter builds its managed argv — prefixing
+  // first makes the adapter see a foreign argv[0] and silently drop its
+  // sandbox / permission / reasoning flags.
+  const launcher = ref<string | null>(null)
+
   // When the effective agent changes AND the user hasn't manually edited
   // argv, reset argv to the backend-declared default. Guards `argv`
   // against being clobbered mid-edit. `default_argv` comes straight
@@ -57,6 +65,9 @@ export function useCreateSessionForm() {
     // Any explicit agent change resets the argv-dirty flag so the new
     // agent's default_argv takes effect — user chose a fresh path.
     argvDirty.value = false
+    // Drop the launcher too. Launchers declare which agents they wrap, and a
+    // stale one would 400 at submit; clearing is quieter than explaining.
+    launcher.value = null
   }
 
   const submitting = ref(false)
@@ -70,6 +81,7 @@ export function useCreateSessionForm() {
       argv: parts,
       session_project_id: sessionProjectId.value || undefined,
       agent: explicitAgent.value || undefined,
+      launcher: launcher.value || undefined,
       initial_prompt: prompt.value || undefined,
     }
   }
@@ -98,7 +110,7 @@ export function useCreateSessionForm() {
   return {
     // fields
     cwd, title, prompt, sessionProjectId,
-    explicitAgent, argv, argvDirty,
+    explicitAgent, argv, argvDirty, launcher,
     // derived
     effectiveAgent, backend, canSubmit, submitting,
     // ops

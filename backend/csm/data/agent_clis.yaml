@@ -1,0 +1,230 @@
+# Agent CLI catalogue — session module only.
+#
+# WHAT THIS IS
+#   A curated list of coding-agent CLIs that CSM's *session* module can spawn
+#   in a PTY. Detection is `which(bin)` against this list, not a scan of PATH:
+#   scanning PATH yields thousands of binaries and tells you nothing about how
+#   to launch one, what to label it, or what it can't do. That metadata only
+#   comes from a list. The cost is that a CLI missing from here is invisible —
+#   which is what the user-defined entries escape hatch is for.
+#
+# WHAT THIS IS *NOT*
+#   Core agents (claude / codex) are NOT listed here. They live in the
+#   AdapterRegistry and carry a full capability set — transcript ingestion,
+#   resume, chat, usage, sync. Everything in CSM is built around those two.
+#   Duplicating them here would create the second-registry divergence this
+#   file is specifically shaped to avoid. Settings merges /api/backends (core)
+#   with this file (session-only) at render time.
+#
+# `confidence` IS LOAD-BEARING
+#   This catalogue was assembled 2026-08-31 from web research, because the
+#   agent-CLI space turns over monthly and an author's recollection is exactly
+#   the wrong source for it. `confidence` records how well-attested each
+#   entry's *binary name* is — the only field that affects behaviour. Entries
+#   below `high` may simply never resolve; that failure is silent-but-benign
+#   (the row renders as "not installed"), and it is why the field is written
+#   down rather than assumed.
+#
+# SCHEMA
+#   id        stable key; also the value stored in Session.agent for `external`
+#   label     display name
+#   kind      external | launcher
+#             external — replaces the agent entirely. Pure PTY: no message
+#                        stream, no resume, no usage. Modelled as a registry
+#                        adapter with an EMPTY capability set, so it is skipped
+#                        by the scan_events() fan-out instead of relying on a
+#                        non-colliding artifact glob.
+#             launcher — wraps a core agent, keeping every capability. Modelled
+#                        as an argv -> argv decorator, not an adapter, because
+#                        an adapter would have to restate the wrapped agent's
+#                        entire artifact story.
+#   bin       candidate executable names, first `which` hit wins
+#   argv      spawn template. {bin} = resolved path. {agent_argv} = the wrapped
+#             adapter's fully-built managed argv (launcher only)
+#   wraps     launcher only: which core agents it may wrap
+#   detect    optional extra evidence (config dirs) — presence hints the CLI is
+#             installed even when the binary is not on the backend's PATH
+#   caveat    shown at the point of selection, not after
+#
+version: 1
+updated: 2026-08-31
+
+clis:
+  # ---- launchers: wrap a core agent, full capability retained -------------
+  - id: stepcode
+    label: StepCode
+    kind: launcher
+    bin: [stepcode]
+    wraps: [claude, codex]
+    argv: ["{bin}", "{agent_argv}"]
+    vendor: BaseMind (internal gateway)
+    homepage: null
+    confidence: high
+    # Verified locally: stepcode execs the SAME claude/codex binary with
+    # gateway auth + model overrides. Its managed CODEX_HOME symlinks
+    # sessions/ straight back to ~/.codex/sessions, and it overrides claude's
+    # settings.json rather than CLAUDE_CONFIG_DIR. So transcripts land exactly
+    # where CSM already tails them and ingestion needs no changes.
+    caveat: >-
+      Routes through the StepCode gateway (codex -> gpt-5.5,
+      claude -> claude-opus-4-6). Its managed settings set
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, which blocks the plan-quota
+      probe — check quota with `stepcode usage` instead.
+
+  # ---- external: pure PTY, no message stream / resume / usage -------------
+  - id: gemini
+    label: Gemini CLI
+    kind: external
+    bin: [gemini]
+    argv: ["{bin}"]
+    vendor: Google
+    homepage: https://github.com/google-gemini/gemini-cli
+    install: {npm: "@google/gemini-cli"}
+    detect: {paths: ["~/.gemini"]}
+    confidence: high
+
+  - id: opencode
+    label: OpenCode
+    kind: external
+    bin: [opencode]
+    argv: ["{bin}"]
+    vendor: anomalyco
+    homepage: https://opencode.ai
+    # npm package was renamed: older docs say `opencode-ai`, an Aug 2026 guide
+    # says `@opencode-ai/cli`. The BINARY is `opencode` either way, and the
+    # binary is the only field detection uses.
+    install: {npm: "@opencode-ai/cli", brew: "anomalyco/tap/opencode"}
+    confidence: high
+
+  - id: aider
+    label: Aider
+    kind: external
+    bin: [aider]
+    argv: ["{bin}"]
+    vendor: Open source
+    homepage: https://aider.chat
+    install: {pip: aider-ai, brew: aider}
+    detect: {paths: ["~/.aider.conf.yml"]}
+    confidence: high
+
+  - id: deepcode
+    label: Deep Code (DeepSeek)
+    kind: external
+    bin: [deepcode]
+    argv: ["{bin}"]
+    vendor: Community (lessweb / vegamo)
+    homepage: https://api-docs.deepseek.com/quick_start/agent_integrations/deepcode/
+    install: {npm: "@vegamo/deepcode-cli"}
+    confidence: high   # install cmd + binary taken from DeepSeek's own API docs
+    caveat: >-
+      NOT an official DeepSeek product. DeepSeek lists it as a community
+      integration and its support team will not troubleshoot it. An official
+      DeepSeek harness ("DeepSeek Code") is reported as in-progress but
+      unreleased as of 2026-08-31 — add it here when it ships.
+      Alternatives in the same niche, not catalogued because they are less
+      attested: `dsc` (deepseekcode, single Go binary) and DeepSeek-TUI.
+
+  - id: iflow
+    label: iFlow CLI
+    kind: external
+    bin: [iflow]
+    argv: ["{bin}"]
+    vendor: Alibaba (心流)
+    homepage: https://cli.iflow.cn/
+    install:
+      npm: "@iflow-ai/iflow-cli"
+      sh: 'bash -c "$(curl -fsSL https://gitee.com/iflow-ai/iflow-cli/raw/main/install.sh)"'
+    confidence: high
+    caveat: >-
+      Free for individual use inside mainland China; fronts GLM / Kimi /
+      DeepSeek / Qwen. Built on a Gemini CLI fork, so its command surface
+      tracks Claude Code closely.
+
+  - id: crush
+    label: Crush
+    kind: external
+    bin: [crush]
+    argv: ["{bin}"]
+    vendor: Charmbracelet
+    homepage: https://github.com/charmbracelet/crush
+    install: {npm: "@charmland/crush", brew: "charmbracelet/tap/crush"}
+    confidence: high
+
+  - id: amp
+    label: Amp
+    kind: external
+    bin: [amp]
+    argv: ["{bin}"]
+    vendor: Sourcegraph
+    homepage: https://ampcode.com
+    install: {npm: "@sourcegraph/amp", sh: "curl -fsSL https://ampcode.com/install.sh | bash"}
+    confidence: high
+
+  - id: qwen
+    label: Qwen Code
+    kind: external
+    bin: [qwen]
+    argv: ["{bin}"]
+    vendor: Alibaba
+    homepage: https://github.com/QwenLM/qwen-code
+    install: {npm: "@qwen-code/qwen-code"}
+    confidence: high
+    caveat: >-
+      Qwen OAuth was discontinued 2026-04-15; needs an API key or an
+      OpenAI-compatible endpoint.
+
+  - id: cursor-agent
+    label: Cursor Agent
+    kind: external
+    bin: [cursor-agent]
+    argv: ["{bin}"]
+    vendor: Anysphere
+    homepage: https://cursor.com
+    install: {sh: "curl https://cursor.com/install -fsS | bash"}
+    confidence: high
+
+  - id: droid
+    label: Droid
+    kind: external
+    bin: [droid]
+    argv: ["{bin}"]
+    vendor: Factory
+    homepage: https://factory.ai
+    install: {sh: "curl -fsSL https://app.factory.ai/cli | sh"}
+    confidence: high
+
+  - id: goose
+    label: Goose
+    kind: external
+    bin: [goose]
+    argv: ["{bin}"]
+    vendor: Block / Agentic AI Foundation
+    homepage: https://goose-docs.ai
+    install: {brew: goose}
+    confidence: medium   # binary name consistently reported, install path varies
+
+  - id: copilot
+    label: GitHub Copilot CLI
+    kind: external
+    bin: [copilot]
+    argv: ["{bin}"]
+    vendor: GitHub
+    homepage: https://github.com/github/copilot-cli
+    confidence: low
+    # Historically invoked as the `gh copilot` extension rather than a
+    # standalone binary. A bare `copilot` may not exist; if it doesn't, this
+    # row just renders as "not installed" and costs nothing.
+
+  - id: kilo
+    label: Kilo CLI
+    kind: external
+    bin: [kilo]
+    argv: ["{bin}"]
+    vendor: Kilo
+    homepage: https://kilo.ai
+    confidence: low      # appears in 2026 roundups; binary name unconfirmed
+
+  # Deliberately excluded:
+  #   warp    — a terminal emulator, not an agent to spawn inside a PTY
+  #   cline   — VS Code extension, no CLI
+  #   kiro / augment — enterprise distribution, binary name unverifiable

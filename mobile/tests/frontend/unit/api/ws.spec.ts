@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { ChatWebSocket } from "../../../../frontend/src/api/ws";
+import { useNotificationsSocket } from "../../../../frontend/src/api/notifications";
 
 // Minimal fake WebSocket for driving ChatWebSocket in tests.
 class FakeWebSocket {
@@ -66,6 +67,30 @@ describe("ChatWebSocket", () => {
     expect(events).toHaveLength(2);
     const first = events[0] as { type: string };
     expect(first.type).toBe("session_status");
+    sock.close();
+  });
+
+  it("delivers flat notification pushes through the hardened socket", async () => {
+    const pushes: { id: string }[] = [];
+    const sock = useNotificationsSocket({
+      onNotification: (notification) => pushes.push(notification),
+    });
+    await Promise.resolve();
+
+    const fake = FakeWebSocket.instances[0];
+    expect(fake.url).toContain("/api/notifications/ws");
+    fake.emit({
+      id: "n1",
+      type: "new_message",
+      session_id: "s1",
+      title: "New message",
+      body: "done",
+      created_at: "2026-09-06T00:00:00Z",
+      read_at: null,
+      dismissed_at: null,
+    });
+
+    expect(pushes.map((item) => item.id)).toEqual(["n1"]);
     sock.close();
   });
 

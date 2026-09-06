@@ -87,6 +87,37 @@ interface ToolStart {
   input: unknown;
 }
 
+/** Server-sent picker, captured from the PreToolUse hook.
+ *
+ *  The transcript is not a reliable carrier for a question that has not been
+ *  answered: claude normally writes the tool_use immediately, but a session on
+ *  2026-08-31 stalled its transcript writes for 40 minutes and the whole
+ *  assistant turn only landed once the question was answered from the desktop.
+ *  For those 40 minutes this screen knew the session was blocked and had no
+ *  options to render. The hook fires when the picker appears, so it does not
+ *  depend on that write. */
+export interface ServerPendingChoice {
+  tool: string;
+  input: unknown;
+  tool_id?: string | null;
+  ts?: string;
+}
+
+/** Build a panel from the hook payload. Same parsing as the transcript path —
+ *  only the source differs, so the two can never disagree about what a given
+ *  tool input means. */
+export function pendingChoiceFromServer(
+  pc: ServerPendingChoice | null | undefined
+): PendingChoice | null {
+  if (!pc || !pc.tool) return null;
+  // A stable id matters more than a real one: the answer state machine resets
+  // whenever `toolId` changes, so an empty string that later flips to the
+  // transcript's real id would rewind a half-answered picker to question 1.
+  // Older CLIs do not put a tool id in the hook payload, so synthesise one.
+  const id = pc.tool_id || `hook:${pc.tool}:${pc.ts ?? ""}`;
+  return buildChoice(pc.tool, id, pc.input);
+}
+
 export function detectPendingChoice(
   events: TranscriptEvent[]
 ): PendingChoice | null {
@@ -103,7 +134,15 @@ export function detectPendingChoice(
     }
   }
   if (!last || answered.has(last.tool_id)) return null;
+  return buildChoice(last.tool, last.tool_id, last.input);
+}
 
+function buildChoice(
+  tool: string,
+  toolId: string,
+  rawInput: unknown
+): PendingChoice | null {
+  const last = { tool, tool_id: toolId, input: rawInput };
   if (last.tool === "AskUserQuestion") {
     const input = last.input as
       | {

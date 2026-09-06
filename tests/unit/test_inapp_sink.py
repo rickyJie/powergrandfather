@@ -4,7 +4,13 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from csm.adapters.inapp_sink import _SEND_TIMEOUT_SEC, InAppSink
+from csm.adapters.inapp_sink import InAppSink
+
+# The fan-out itself (attach/detach/send, dead-client eviction, this timeout)
+# lives in `ws_fanout` now — `InAppSink` is the notification-shaped subclass,
+# and the session-row push is a second one. These tests still exercise it
+# through `InAppSink` because that is the instance production wires up.
+from csm.adapters.ws_fanout import _SEND_TIMEOUT_SEC
 
 
 class _FakeWS:
@@ -62,7 +68,7 @@ async def test_send_drops_client_that_raises():
 async def test_send_drops_client_that_times_out(monkeypatch, caplog):
     """A hung TCP client shouldn't block the fan-out or stay in the
     set forever. We shrink the send timeout so the test runs fast."""
-    from csm.adapters import inapp_sink as mod
+    from csm.adapters import ws_fanout as mod
     monkeypatch.setattr(mod, "_SEND_TIMEOUT_SEC", 0.1)
     sink = InAppSink()
     hung = _FakeWS(hang=True)

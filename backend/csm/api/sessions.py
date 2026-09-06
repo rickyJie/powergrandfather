@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from csm.api._assets import asset, script_tag
 from csm.api._deps import _require_access_ws
 from csm.api._serialize import iso_utc
+from csm.backends.base import Capability
 from csm.config import settings
 from csm.models import Session as SessionModel
 from csm.models.session import SessionStatus, SessionType
@@ -33,6 +34,7 @@ from csm.modules.agent.jsonl_fast_tail import (
     conversation_jsonl_path,
     get_history,
 )
+from csm.modules.session_manager.launcher import LauncherError
 from csm.modules.session_manager.manager import ClaudeSessionIdConflict, SessionManager
 
 log = logging.getLogger(__name__)
@@ -188,6 +190,57 @@ def _mgr(request: Request) -> SessionManager:
     return mgr
 
 
+# Fallback capability holders for apps built WITHOUT an AdapterRegistry —
+# most unit tests construct a bare app. Both real adapters declare TRANSCRIPT
+# and RESUME_SESSION, so answering "yes" for exactly these two reproduces the
+# pre-capability behaviour instead of failing closed and breaking those tests.
+_BUILTIN_AGENTS = frozenset({"claude", "codex"})
+
+
+def _agent_supports(app: Any, agent: str, cap: Any) -> bool:
+    """Does `agent`'s adapter declare `cap`?
+
+    Replaces the `agent in ("claude", "codex")` tests that used to be spelled
+    out across this module. Those were never really about identity — they
+    asked "does this have a transcript I can read" and "can this be resumed"
+    — and they answer wrongly for any adapter added later. A registry entry
+    with an empty capability set (a CLI we can only give a PTY to) must fall
+    out of chat, resume and transcript lookup on its own, without a fourth
+    name being threaded through every call site.
+    """
+    reg = getattr(getattr(app, "state", None), "adapter_registry", None)
+    if reg is None:
+        return agent in _BUILTIN_AGENTS
+    try:
+        adapter = reg.get(agent)
+    except Exception:
+        # Unregistered agent — nothing can be claimed about it.
+        return False
+    return cap in adapter.capabilities
+
+
+def _expected_argv0(app: Any, agent: str) -> str:
+    """The one binary `POST /api/sessions` will accept as argv[0] for `agent`.
+
+    Read off the adapter's own `default_argv()` instead of a hardcoded
+    {claude: claude, codex: codex} map: a newly registered adapter becomes
+    spawnable the moment it declares its command, with no second place to
+    remember. Also handles the case the old map could not — an adapter whose
+    id differs from its binary (`cursor-agent`, `deepcode`).
+    """
+    reg = getattr(getattr(app, "state", None), "adapter_registry", None)
+    if reg is not None:
+        try:
+            default = reg.get(agent).default_argv()
+        except Exception:
+            default = ""
+        if default and default.split():
+            return default.split()[0]
+    # No registry (bare-app unit tests) — same answer the old map's `.get()`
+    # default gave.
+    return agent
+
+
 async def _resolve_effective_agent(
     request: Request, requested: str | None,
 ) -> str:
@@ -244,6 +297,10 @@ class CreateSessionBody(BaseModel):
     # `backend` is accepted as a deprecated alias for one release.
     agent: str | None = None
     backend: str | None = None  # deprecated alias for `agent`
+    # Catalogue launcher id (e.g. "stepcode") that wraps the agent's own
+    # command. Orthogonal to `agent`: the wrapped agent keeps every
+    # capability, so the row stays fully chattable / resumable.
+    launcher: str | None = None
 
 
 def _serialize(row, *, check_jsonl: bool = True) -> dict[str, Any]:
@@ -256,6 +313,7 @@ def _serialize(row, *, check_jsonl: bool = True) -> dict[str, Any]:
     return {
         "id": row.id,
         "title": row.title,
+        "title_manual": bool(getattr(row, "title_manual", False)),
         "type": row.type.value if hasattr(row.type, "value") else row.type,
         "cwd": row.cwd,
         "status": row.status.value if hasattr(row.status, "value") else row.status,
@@ -265,6 +323,7 @@ def _serialize(row, *, check_jsonl: bool = True) -> dict[str, Any]:
         "exit_code": row.exit_code,
         "external_session_id": row.external_session_id,
         "agent": agent,
+        "launcher": getattr(row, "launcher", None),
         "rollout_path": rollout_path,
         # Deprecated aliases (one-release compat window). New consumers should
         # use `external_session_id` (adapter-neutral) and `agent` / `rollout_path`.
@@ -275,6 +334,10 @@ def _serialize(row, *, check_jsonl: bool = True) -> dict[str, Any]:
         # List endpoints fill this asynchronously in `_serialize_list_rows`;
         # single-row mutation/detail responses keep the direct disk-truth
         # check so Resume availability is immediately accurate.
+        # Deliberately still a name test, not a capability one: the field
+        # name is the contract — it means "claude's JSONL convention", not
+        # "has a transcript". Codex bears a transcript and is False here too.
+        # Any other agent is False, which is already the right answer.
         "jsonl_present": (
             _jsonl_present(row.cwd, row.external_session_id)
             if agent == "claude" and check_jsonl
@@ -353,8 +416,7 @@ async def create_session(body: CreateSessionBody, request: Request):
     if body.argv is not None and len(body.argv) > 0:
         # argv[0] allowlist depends on adapter so codex sessions aren't
         # rejected as "not claude".
-        allowed_argv0 = {"claude": "claude", "codex": "codex"}
-        expected = allowed_argv0.get(effective_agent, effective_agent)
+        expected = _expected_argv0(request.app, effective_agent)
         if body.argv[0] != expected:
             if os.getenv("CSM_ALLOW_ARBITRARY_ARGV") != "1":
                 raise HTTPException(
@@ -380,7 +442,13 @@ async def create_session(body: CreateSessionBody, request: Request):
             run_id=body.run_id,
             argv=body.argv,
             agent=effective_agent,
+            launcher=body.launcher,
         )
+    except LauncherError as e:
+        # Unknown / uninstalled / wrong-agent launcher. 400 rather than a
+        # silent unwrapped spawn: the whole point of choosing one is which
+        # account and model the session runs on.
+        raise HTTPException(status_code=400, detail=str(e))
     except ClaudeSessionIdConflict as e:
         raise HTTPException(
             status_code=409,
@@ -599,6 +667,16 @@ async def _load_edits_for_session(
         return row, []
 
     agent = getattr(row, "agent", "claude") or "claude"
+    if not _agent_supports(request.app, agent, Capability.TRANSCRIPT):
+        # PTY-only adapter: there is no transcript to diff. Empty list rather
+        # than falling through to the claude branch below, which would build a
+        # JSONL path that cannot exist and report "no edits" for the wrong
+        # reason.
+        return row, []
+    # Reached only by transcript-bearing adapters. The claude/codex split is
+    # over file-layout convention, not capability; a third such adapter should
+    # move this onto the adapter (a `transcript_path()` method) rather than
+    # adding a third branch.
     if agent == "codex":
         rollout: Path | None = None
         if row.rollout_path:
@@ -1518,6 +1596,9 @@ async def resume_session(sid: str, request: Request):
                     title=fresh_old.title,
                     resume_from=external_sid_to_resume,
                     agent=fresh_old.agent,
+                    # Resuming through a different gateway than the original
+                    # would move the spend without saying so.
+                    launcher=getattr(fresh_old, "launcher", None),
                 )
             except ClaudeSessionIdConflict as e:
                 raise HTTPException(
@@ -1739,6 +1820,58 @@ async def purge_session(sid: str, request: Request):
     return {"purged": sid}
 
 
+@router.websocket("/events")
+async def session_events(websocket: WebSocket):
+    """Live session-row changes: `{type: "session.updated", sessions: [...]}`.
+
+    One app-level socket carrying every row, rather than a per-session one:
+    the drawer renders all of them and the chat header renders one, and both
+    read the same client-side store, so a single stream keeps them from
+    disagreeing.
+
+    Each `sessions[]` entry is a PARTIAL row to be merged over whatever the
+    client already holds — see `watcher.push_payload` for why it deliberately
+    omits `jsonl_present`. A snapshot of the live rows is sent on connect so a
+    socket that was down for a while doesn't leave stale rows on screen.
+
+    Declared BEFORE `/{sid}/ws` so `events` is never taken for a session id.
+    """
+    _require_access_ws(websocket)
+    watcher = websocket.app.state.session_watcher
+    sink = websocket.app.state.session_sink
+    await sink.attach(websocket)
+    try:
+        await websocket.send_json(
+            {"type": "session.snapshot", "sessions": await watcher.snapshot()}
+        )
+    except Exception:
+        sink.detach(websocket)
+        return
+    try:
+        while True:
+            # Push-only, but answer the client's heartbeat: it pings while
+            # idle and closes the socket if no reply lands, so a silently
+            # dropped connection reconnects instead of sitting dead.
+            text = await websocket.receive_text()
+            if not text:
+                continue
+            is_ping = text.strip() == "ping"
+            if not is_ping:
+                try:
+                    is_ping = json.loads(text).get("type") == "ping"
+                except Exception:
+                    is_ping = False
+            if is_ping:
+                try:
+                    await websocket.send_text('{"type": "pong"}')
+                except Exception:
+                    break
+    except Exception:
+        pass
+    finally:
+        sink.detach(websocket)
+
+
 @router.websocket("/{sid}/ws")
 async def attach(websocket: WebSocket, sid: str):
     _require_access_ws(websocket)
@@ -1887,6 +2020,8 @@ async def _transcript_path_for(row) -> Path | None:
     """
     from csm.modules.session_manager.changes import find_codex_rollout
 
+    # Callers gate on Capability.TRANSCRIPT first, so this only ever sees
+    # transcript-bearing adapters; the split below is file-layout convention.
     agent = (getattr(row, "agent", "claude") or "claude")
     if agent == "codex":
         if row.rollout_path:
@@ -1913,10 +2048,39 @@ async def _transcript_path_for(row) -> Path | None:
         return None
 
 
-# Agents whose transcript `route_record()` knows how to normalise into chat
-# events. Anything else has no chat surface — the client should fall back to
-# the terminal view rather than sit on a socket that will never emit.
-_CHATTABLE_AGENTS = ("claude", "codex")
+# Chat requires a transcript for `route_record()` to normalise, so the
+# predicate is `Capability.TRANSCRIPT` rather than a name list (this was
+# `_CHATTABLE_AGENTS = ("claude", "codex")`). An adapter that can only be
+# given a PTY declares no capabilities and is refused here, so the client
+# falls back to the terminal view instead of sitting on a socket that will
+# never emit.
+
+# Longest snippet kept per rail node. Enough for the tap preview; the client
+# never renders more than one line of it.
+_NODE_TEXT_CHARS = 90
+# Ceiling on rail nodes shipped. A transcript with more human turns than this
+# would make a rail of unclickable dots anyway, so the newest are the useful
+# ones. Bounds the frame at roughly 200KB worst case.
+_NODE_INDEX_MAX = 2000
+
+
+def _user_message_index(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Index of every human-typed message across the WHOLE transcript.
+
+    Feeds the mobile jump rail. `i` indexes the same `events` array the
+    history frame's `offset` addresses, so the client can tell which nodes
+    are already loaded and page back to reach the rest.
+
+    Machine-filed role-"user" records are dropped here (they are never
+    something the human said, so no surface wants them); slash commands stay
+    in and are filtered client-side, where that rule already lives.
+    """
+    out = [
+        {"i": i, "text": (e.get("text") or "")[:_NODE_TEXT_CHARS], "ts": e.get("ts")}
+        for i, e in enumerate(events)
+        if e.get("type") == "user_message" and not e.get("injected")
+    ]
+    return out[-_NODE_INDEX_MAX:]
 
 # Longest snippet kept per rail node. Enough for the tap preview; the client
 # never renders more than one line of it.
@@ -1969,7 +2133,7 @@ async def session_message_stream(ws: WebSocket, sid: str):
         await ws.close(code=4404)
         return
     agent = (row.agent or "claude")
-    if agent not in _CHATTABLE_AGENTS:
+    if not _agent_supports(ws.app, agent, Capability.TRANSCRIPT):
         await ws.send_json(
             {"type": "error", "detail": f"chat not supported for agent {agent!r}"}
         )
@@ -2064,6 +2228,7 @@ async def session_message_stream(ws: WebSocket, sid: str):
             "external_session_id": row.external_session_id,
             "claude_session_id": row.external_session_id,
             "jsonl_path": str(path),
+            "pending_choice": getattr(row, "pending_choice", None),
         }
     )
 
@@ -2114,6 +2279,12 @@ async def session_message_stream(ws: WebSocket, sid: str):
                 # the client can tell loaded from not-yet-loaded and page back
                 # to reach one. Text is a snippet for the tap preview only.
                 "nodes": _user_message_index(events),
+                # The picker the session is blocked on, straight from the
+                # PreToolUse hook. NOT derived from `events`: an unanswered
+                # tool_use is only in the transcript once claude has flushed
+                # it, and a stalled flush left mobile with a session it knew
+                # was blocked and no options to show for 40 minutes.
+                "pending_choice": getattr(row, "pending_choice", None),
             })
         except Exception as e:
             if _client_gone(e):
@@ -2124,6 +2295,39 @@ async def session_message_stream(ws: WebSocket, sid: str):
     # Live tail resumes exactly after the snapshot — no re-parse, no gap.
     tail = JsonlFastTail(path=path, on_event=on_event, poll_interval_sec=0.2)
     await tail.start(replay_from_start=False, start_offset=parsed_offset)
+
+    # The picker can appear while the client is already attached, and it is
+    # written by the hook rather than the transcript, so the tail above will
+    # never see it. Poll the row and push on change. The client's own
+    # heartbeat is 25s, which is far too long to sit in front of a question
+    # whose buttons have not appeared yet.
+    async def _watch_pending_choice() -> None:
+        last = getattr(row, "pending_choice", None)
+        while True:
+            await asyncio.sleep(1.5)
+            try:
+                fresh = await mgr.get_session(sid)
+            except Exception:
+                continue
+            if fresh is None:
+                return
+            current = getattr(fresh, "pending_choice", None)
+            if current == last:
+                continue
+            last = current
+            async with send_lock:
+                try:
+                    await ws.send_json({
+                        "type": "pending_choice",
+                        "pending_choice": current,
+                        "status": fresh.status.value,
+                    })
+                except Exception as e:
+                    if not _client_gone(e):
+                        log.exception("pending_choice push failed for %s", sid)
+                    return
+
+    choice_watcher = asyncio.create_task(_watch_pending_choice())
 
     try:
         while True:
@@ -2165,4 +2369,5 @@ async def session_message_stream(ws: WebSocket, sid: str):
     except Exception:
         log.exception("session ws receive failed for %s", sid)
     finally:
+        choice_watcher.cancel()
         await tail.stop()

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { mount } from "@vue/test-utils";
 import { setActivePinia, createPinia } from "pinia";
 import { createRouter, createMemoryHistory } from "vue-router";
-import Vant from "vant";
+import Vant, { PullRefresh } from "vant";
 
 import SessionDrawer from "../../../../frontend/src/components/SessionDrawer.vue";
 import { useSessionsStore } from "../../../../frontend/src/stores/sessions";
@@ -33,8 +33,10 @@ function row(over: Partial<SessionRow> = {}): SessionRow {
   } as SessionRow;
 }
 
-// The drawer refreshes on mount, so the rows have to come from the API mock —
-// seeding the store directly would just be overwritten.
+// The drawer fetches on mount when the store is empty, so rows come from the
+// API mock. (It fetches ONCE per app launch — it lives inside a `van-popup`
+// that never unmounts. Everything after that arrives on the app-level
+// `/api/sessions/events` socket, which App.vue owns.)
 async function drawer(rows: SessionRow[] = []) {
   vi.spyOn(sessionsApi, "list").mockResolvedValue({
     count: rows.length,
@@ -62,6 +64,15 @@ describe("SessionDrawer", () => {
     // hunt for it. Removed deliberately — assert it stays removed.
     expect(w.find('[aria-label="Notifications"]').exists()).toBe(false);
     expect(w.html()).not.toContain("van-icon-bell");
+  });
+
+  it("truncates automatic titles to eight characters", async () => {
+    const w = await drawer([
+      row({ title: "这是一个非常长的自动标题", title_manual: false }),
+    ]);
+
+    expect(w.find(".row-title").text()).toBe("这是一个非常长的");
+    expect(w.find(".row-title").attributes("title")).toBe("这是一个非常长的自动标题");
   });
 
   it("shows new messages on the session they arrived in", async () => {
@@ -93,5 +104,81 @@ describe("SessionDrawer", () => {
     const w = await drawer([row({ unread_count: 3 })]);
 
     expect(w.find(".badge").text()).toBe("3");
+  });
+
+  it("a row push moves the status dot with no refetch", async () => {
+    // The list used to be fetched exactly once per app launch, so a session
+    // going running -> waiting_auth never showed on the phone at all.
+    const w = await drawer([row({ status: "running" })]);
+    expect(w.find(".dot").classes()).toContain("live");
+
+    useSessionsStore().upsertOne({ id: "s1", status: "waiting_auth" } as never);
+    await flush();
+
+    expect(w.find(".dot").classes()).toContain("idle");
+  });
+
+  it("refetches the whole list from the header button", async () => {
+    // The cold fetch runs at most once per app launch, so when the app-level
+    // `/api/sessions/events` socket isn't delivering — tunnel drop, or a
+    // backend older than the route — the drawer has no way back to the truth.
+    // It sat on the single row ChatView had seeded into the store.
+    const w = await drawer([row()]);
+    expect(w.findAll(".row")).toHaveLength(1);
+
+    vi.spyOn(useNotificationsStore(), "refresh").mockResolvedValue();
+    vi.spyOn(sessionsApi, "list").mockResolvedValue({
+      count: 2,
+      items: [row(), row({ id: "s2", title: "second" })],
+      has_more: false,
+    } as never);
+
+    await w.find('[aria-label="Refresh"]').trigger("click");
+    await flush();
+
+    expect(w.findAll(".row")).toHaveLength(2);
+  });
+
+  it("refetches on the pull gesture as well as the button", async () => {
+    const w = await drawer([row()]);
+    vi.spyOn(useNotificationsStore(), "refresh").mockResolvedValue();
+    const list = vi.spyOn(sessionsApi, "list").mockResolvedValue({
+      count: 1,
+      items: [row()],
+      has_more: false,
+    } as never);
+    list.mockClear();
+
+    await w.findComponent(PullRefresh).vm.$emit("refresh");
+    await flush();
+
+    expect(list).toHaveBeenCalled();
+  });
+
+  it("says the fetch failed rather than claiming there are no sessions", async () => {
+    // "No sessions" is an answer, and the wrong one on a phone whose link just
+    // blipped — it reads as "nothing is running" on a console with six live
+    // agents, with no hint that anything went wrong or that retrying helps.
+    vi.spyOn(sessionsApi, "list").mockRejectedValue(new Error("tunnel"));
+
+    const w = mount(SessionDrawer, { global: { plugins: [Vant, router] } });
+    await flush();
+
+    expect(w.find(".state-msg").exists()).toBe(true);
+    // `.text()`, not `.html()`: the dev build keeps template comments in the
+    // output, and one of them quotes this very string.
+    expect(w.text()).not.toContain("No sessions");
+  });
+
+  it("an unconfirmed read receipt holds the server counter at zero", async () => {
+    // `unread_count` is a bare integer with no ids to match on, so nothing
+    // else can suppress it — and the row push would otherwise reinstate the
+    // dot on a chat you have already read.
+    const notif = useNotificationsStore();
+    vi.spyOn(notif, "isPendingRead").mockReturnValue(true);
+
+    const w = await drawer([row({ unread_count: 3 })]);
+
+    expect(w.find(".badge").exists()).toBe(false);
   });
 });

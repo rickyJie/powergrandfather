@@ -74,6 +74,8 @@ class CodexAdapter:
             Capability.POST_SPAWN_BIND,
             Capability.INTERACTIVE_STREAM,
             Capability.RESUME_SESSION,
+            # ~/.codex/sessions/**/rollout-*.jsonl, tailed by scan_events().
+            Capability.TRANSCRIPT,
             # codex auto-populates `threads.title` from the first user prompt;
             # see lookup_external_title.
             Capability.EXTERNAL_TITLE,

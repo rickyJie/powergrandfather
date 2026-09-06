@@ -24,6 +24,8 @@ function newMsgId(): string {
 export interface SessionRow {
   id: string;
   title: string | null;
+  /** True only when the user explicitly named/renamed this session in CSM. */
+  title_manual?: boolean;
   type: string;
   cwd: string;
   status: string;
@@ -67,6 +69,38 @@ export interface CreateSessionPayload {
   session_project_id?: string | null;
   /** Explicit agent override; omit to use the user default. */
   agent?: string;
+}
+
+/**
+ * A frame on the app-level `/api/sessions/events` socket.
+ *
+ * `sessions[]` entries are PARTIAL rows to be MERGED over what the client
+ * already holds — the backend omits `jsonl_present` on purpose, because
+ * pushing its `false` default would overwrite a correct `true` from the detail
+ * GET and hide the Resume button. See backend
+ * `modules/session_manager/watcher.py::push_payload`.
+ */
+export interface SessionRowFrame {
+  type: "session.snapshot" | "session.updated";
+  sessions: (Partial<SessionRow> & { id: string })[];
+}
+
+/** Narrow an untyped socket payload to a row frame, dropping junk entries. */
+export function asSessionRowFrame(data: unknown): SessionRowFrame | null {
+  if (!data || typeof data !== "object") return null;
+  const type = (data as { type?: unknown }).type;
+  if (type !== "session.snapshot" && type !== "session.updated") return null;
+  const rows = (data as { sessions?: unknown }).sessions;
+  if (!Array.isArray(rows)) return null;
+  return {
+    type,
+    sessions: rows.filter(
+      (r): r is Partial<SessionRow> & { id: string } =>
+        !!r &&
+        typeof r === "object" &&
+        typeof (r as { id?: unknown }).id === "string",
+    ),
+  };
 }
 
 export interface SessionListResult {

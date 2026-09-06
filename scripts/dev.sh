@@ -21,8 +21,11 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Backend (uvicorn)
+# --timeout-keep-alive 75: see the long note in scripts/start.sh. Vite proxies
+# /api here, so dev has the same pooled-connection lifetime as prod and should
+# not diverge on it.
 echo "[dev] starting backend on 127.0.0.1:8000"
-( cd "$PROJECT_ROOT" && uvicorn csm.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir backend ) &
+( cd "$PROJECT_ROOT" && uvicorn csm.main:app --host 127.0.0.1 --port 8000 --timeout-keep-alive 75 --reload --reload-dir backend ) &
 PIDS+=($!)
 
 # Frontend (vite)

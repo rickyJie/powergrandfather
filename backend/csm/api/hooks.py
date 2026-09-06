@@ -25,6 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 
 from csm.api._deps import _require_loopback_and_host
+from csm.api._serialize import iso_utc
 from csm.api.sessions import _jsonl_present
 from csm.config import settings
 from csm.core.events import Event, EventType
@@ -54,6 +55,12 @@ _UNKNOWN_SID_RETRY_DELAY_SEC = 0.15
 # retired: they either send a non-soft reason OR the PTY dies and
 # SessionManager's reaper marks the row terminal independently.
 _SOFT_SESSION_END_REASONS = {"clear"}
+# Tools that block the CLI on an in-terminal picker whose options a client can
+# render as buttons. Their PreToolUse payload carries everything needed, so
+# `Session.pending_choice` is filled from the hook instead of waiting for the
+# transcript to catch up. Kept narrow on purpose: a tool whose input is not a
+# choice list would put an unanswerable panel in front of the user.
+_CHOICE_TOOLS = frozenset({"AskUserQuestion", "ExitPlanMode"})
 # `SessionStart` sources where the user/agent deliberately rotated the
 # transcript in-place. Adopting the new claude_session_id is correct here even
 # though the old JSONL still has content, so these bypass the half-born-claude
@@ -225,6 +232,9 @@ async def _dispatch(db, sess: Session, event_name: str, body: dict[str, Any]) ->
                 )
 
     elif event_name == "UserPromptSubmit":
+        # Typing a message is another way to get past a picker (the CLI's
+        # "Type something" row), so the pending one is no longer pending.
+        sess.pending_choice = None
         if not pty_unavailable:
             sess.status = SessionStatus.RUNNING
 
@@ -238,6 +248,28 @@ async def _dispatch(db, sess: Session, event_name: str, body: dict[str, Any]) ->
                 hint = tin[k][:80]
                 break
         sess.current_tool = f"{tool}: {hint}" if hint else tool
+        # Capture the picker payload here rather than waiting for the
+        # transcript. The hook fires the moment the picker appears and carries
+        # the full questions/options blob; the transcript normally carries it
+        # too, but on 2026-08-31 a session stalled its writes for 40 minutes
+        # and the whole assistant turn only landed once the question had been
+        # answered from the desktop. Mobile renders from the transcript, so it
+        # spent those 40 minutes knowing the session was blocked with nothing
+        # to offer. This path does not depend on that write landing.
+        if tool in _CHOICE_TOOLS:
+            sess.pending_choice = {
+                "tool": tool,
+                "input": tin,
+                # Newer CLIs pass the id; without it the client falls back to
+                # clearing on the next tool / turn end, which is what the
+                # `else` branch below arranges.
+                "tool_id": body.get("tool_use_id") or body.get("tool_id"),
+                "ts": iso_utc(now),
+            }
+        else:
+            # Any other tool means the picker is behind us: answering it is
+            # what let claude reach this call.
+            sess.pending_choice = None
         if not pty_unavailable:
             sess.status = SessionStatus.RUNNING
         # Record file writes for the "📄 Files" popover.
@@ -269,6 +301,7 @@ async def _dispatch(db, sess: Session, event_name: str, body: dict[str, Any]) ->
 
     elif event_name == "Stop":
         sess.current_tool = None
+        sess.pending_choice = None
         # Stop hook fires when claude finishes an assistant turn —
         # control is back to the user. The state is IDLE ("waiting for
         # user, no explicit prompt"), NOT RUNNING. Setting RUNNING here
@@ -310,6 +343,7 @@ async def _dispatch(db, sess: Session, event_name: str, body: dict[str, Any]) ->
         sess.ended_at = now
         sess.status = SessionStatus.EXITED
         sess.current_tool = None
+        sess.pending_choice = None
 
 
 def _read_last_assistant_text(transcript_path: str) -> str | None:

@@ -98,6 +98,21 @@ class Capability(StrEnum):
     # `custom-title` / `ai-title` records inside the JSONL transcript, which
     # the tailer already picks up, so it does not declare this.
     EXTERNAL_TITLE = "external_title"
+    # Adapter's CLI writes a machine-readable transcript that CSM tails to
+    # derive events (claude: ~/.claude/projects/**/*.jsonl, codex:
+    # ~/.codex/sessions/**/rollout-*.jsonl).
+    #
+    # This gates the `scan_events()` fan-out in EventStream. Adapters that
+    # spawn a CLI but have nothing to ingest MUST NOT declare it — that is
+    # what lets a bare-PTY adapter join the registry without being polled,
+    # and it is a stronger guarantee than "its artifact glob happens not to
+    # collide": two adapters over ONE corpus double-ingest, which shows up
+    # as duplicated messages and double-counted usage rather than a crash.
+    #
+    # It is also the honest predicate behind "can this session have a
+    # message stream / be chatted with", both of which used to be spelled
+    # `agent in ("claude", "codex")`.
+    TRANSCRIPT = "transcript"
 
     # ---- Multi-agent config sync (P0 v3) ------------------------------
     # Adapter can read/write the CLI's memory files (CLAUDE.md / AGENTS.md)
