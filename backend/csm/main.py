@@ -756,7 +756,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="PowerGrandFather - Claude Session Manager",
-    version="0.10.1",
+    version="0.10.2",
     lifespan=lifespan,
 )
 
