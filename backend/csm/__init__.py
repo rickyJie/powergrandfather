@@ -1,2 +1,2 @@
 """PowerGrandFather - Claude Session Manager."""
-__version__ = "0.10.2"
+__version__ = "0.13.0"

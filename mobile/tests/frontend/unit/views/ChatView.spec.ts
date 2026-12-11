@@ -14,8 +14,10 @@ import { notificationsApi } from "../../../../frontend/src/api/notifications";
 // transcript the way a real tunnel does — late.
 let socketOpts: Record<string, (arg?: unknown) => void> = {};
 const socketClose = vi.fn();
+const socketConnect = vi.fn();
 vi.mock("../../../../frontend/src/api/ws", () => ({
   useSessionMessageSocket: (_sid: string, opts: Record<string, () => void>) => {
+    socketConnect();
     socketOpts = opts;
     return { close: socketClose, send: vi.fn() };
   },
@@ -72,7 +74,10 @@ async function openSession(sid: string) {
 const mounted: { unmount: () => void }[] = [];
 
 async function chatView() {
-  const w = mount(ChatView, { global: { plugins: [Vant, router] } });
+  const w = mount(ChatView, { global: {
+    plugins: [Vant, router],
+    stubs: { AcpConversationPanel: { template: '<div class="acp-panel-stub" />' } },
+  } });
   mounted.push(w);
   await flushPromises();
   return w;
@@ -85,6 +90,7 @@ beforeEach(async () => {
   setActivePinia(createPinia());
   socketOpts = {};
   socketClose.mockClear();
+  socketConnect.mockClear();
   await router.push("/");
   await router.isReady();
   // Opening a chat fires a read receipt; let it resolve instead of letting
@@ -98,6 +104,72 @@ afterEach(() => {
 });
 
 describe("ChatView — switching sessions", () => {
+  it("removes a question answered elsewhere even while history still lacks its result", async () => {
+    useSessionsStore().upsertOne(row());
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(row() as never);
+    await openSession("s1");
+    const wrapper = await chatView();
+    const input = { questions: [{ question: "Initial question?", options: [{ label: "Yes" }] }] };
+    const existing = { tool: "AskUserQuestion", tool_id: "q1", input };
+    const events = [{ ...existing, type: "tool_use_start", ts: "2026-08-26T00:00:00Z" }];
+
+    socketOpts.onEvent?.({ type: "history", events, pending_choice: existing });
+    await flushPromises();
+    expect(wrapper.find(".choice-q").text()).toContain("Initial question?");
+
+    socketOpts.onEvent?.({ type: "pending_choice", pending_choice: null, status: "running" });
+    await flushPromises();
+    expect(wrapper.find(".choice").exists()).toBe(false);
+
+    // Reopening the session can replay the old tool call before its result.
+    socketOpts.onEvent?.({ type: "history", events, pending_choice: null });
+    await flushPromises();
+    expect(wrapper.find(".choice").exists()).toBe(false);
+
+    const nextInput = { questions: [{ question: "New question?", options: [{ label: "No" }] }] };
+    socketOpts.onEvent?.({
+      type: "pending_choice",
+      pending_choice: { tool: "AskUserQuestion", tool_id: "q2", input: nextInput },
+    });
+    await flushPromises();
+    expect(wrapper.find(".choice-q").text()).toContain("New question?");
+  });
+
+  it("can infer a picker from history on a server that does not report pending_choice", async () => {
+    useSessionsStore().upsertOne(row());
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(row() as never);
+    await openSession("s1");
+    const wrapper = await chatView();
+
+    socketOpts.onEvent?.({
+      type: "history",
+      events: [{
+        type: "tool_use_start", tool: "AskUserQuestion", tool_id: "q1", ts: "2026-08-26T00:00:00Z",
+        input: { questions: [{ question: "Legacy question?", options: [{ label: "Yes" }] }] },
+      }],
+    });
+    await flushPromises();
+    expect(wrapper.find(".choice-q").text()).toContain("Legacy question?");
+  });
+
+  it("opens an ACP panel without attaching the legacy JSONL socket", async () => {
+    const acp = row({
+      agent: "opencode",
+      runtime: {
+        binding_id: "binding", conversation_id: "conversation", runtime_epoch: 1,
+        profile_id: "acp-v1", profile_schema_version: 1,
+        control: "acp", events: "acp", protocol_version: "1",
+        features: ["structured_messages", "history", "resume"],
+      },
+    });
+    useSessionsStore().upsertOne(acp);
+    vi.spyOn(sessionsApi, "get").mockResolvedValue(acp as never);
+    await openSession("s1");
+    const wrapper = await chatView();
+    expect(wrapper.find(".acp-panel-stub").exists()).toBe(true);
+    expect(socketConnect).not.toHaveBeenCalled();
+  });
+
   it("shows only eight characters for an automatically generated title", async () => {
     useSessionsStore().upsertOne(
       row({ title: "这是一个非常长的自动标题", title_manual: false }),
@@ -315,11 +387,18 @@ describe("ChatView — switching sessions", () => {
     vi.spyOn(sessionsApi, "get").mockResolvedValue(row({ status: "running" }) as never);
     await openSession("s1");
     const w = await chatView();
-    expect(w.find(".dot").classes()).toContain("live");
+    expect(w.find(".dot").classes()).toContain("running");
+    expect(w.text()).toContain("Running");
+
+    store.upsertOne({ id: "s1", status: "waiting_input" });
+    await flushPromises();
+    expect(w.find(".dot").classes()).toContain("waiting_input");
+    expect(w.text()).toContain("Waiting for answer");
 
     store.upsertOne({ id: "s1", status: "exited" });
     await flushPromises();
 
-    expect(w.find(".dot").classes()).not.toContain("live");
+    expect(w.find(".dot").classes()).toContain("exited");
+    expect(w.find(".dot").classes()).not.toContain("running");
   });
 });

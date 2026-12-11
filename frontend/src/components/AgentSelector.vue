@@ -3,16 +3,9 @@
   Settings page). Filters to `status.usable` by default so unusable
   adapters don't appear as valid choices.
 
-  Grouped into full agents and terminal-only CLIs, because those are not the
-  same offer and the difference is invisible once you've picked. A full agent
-  gives you the message stream, resume and usage; a terminal-only CLI gives you
-  a PTY and nothing else. The group heading says so at the moment of choosing
-  rather than leaving it to be discovered afterwards, when an empty message
-  stream reads as a bug.
-
-  The split is derived from the backend-declared `transcript` capability, not
-  from a name list, so a newly catalogued CLI lands in the right group without
-  touching this file.
+  Groups use backend-declared transcript support. Terminal CLIs can still
+  support native resume (OpenCode), so the group makes no blanket claim
+  about resume. Desktop selection always uses the terminal profile.
 
   Emits `update:modelValue` with the selected adapter name.
 -->
@@ -36,7 +29,9 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: string | null): void }>()
 
 const store = useBackendsStore()
 const clis = useSessionClisStore()
-onMounted(() => { store.ensureLoaded(); clis.ensureLoaded() })
+// Re-probe on mount rather than trusting a process-lifetime cache: users often
+// install a CLI in another terminal immediately before opening this picker.
+onMounted(() => { store.refresh(); clis.refresh() })
 
 // M9.2: `usable` is now a Pinia getter (computed), so reactive updates
 // propagate cleanly and we don't allocate a new array per render.
@@ -83,7 +78,7 @@ function onChange(e: Event) {
           :value="opt.name"
         >{{ opt.display_name }} ({{ opt.name }})</option>
       </optgroup>
-      <optgroup v-if="terminalOnly.length" label="Terminal only — no message stream / resume">
+      <optgroup v-if="terminalOnly.length" label="Terminal CLIs">
         <option
           v-for="opt in terminalOnly"
           :key="opt.name"

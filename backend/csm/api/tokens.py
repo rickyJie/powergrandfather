@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from csm.api._deps import get_db_sessionmaker
@@ -290,8 +290,8 @@ async def quota(
 def _serialize_usage_snapshot(s) -> dict[str, Any] | None:
     if s is None:
         return None
-    # Both agents share the same shape now — codex fills week_* + tier
-    # from /status and leaves session_* None (no 5h window for codex).
+    # Both agents share the same shape, 5h window included: codex grew one
+    # (`5h limit:` in /status), and the probe reads it as of 2026-09-15.
     return {
         "ts": iso_utc(s.ts),
         "agent": getattr(s, "agent", "claude"),
@@ -307,6 +307,59 @@ def _serialize_usage_snapshot(s) -> dict[str, Any] | None:
     }
 
 
+def _serialize_usage_live_snapshot(latest_attempt, latest_success=None) -> dict[str, Any] | None:
+    """Keep the last good quota visible when a newer probe fails.
+
+    ``ts`` remains the age of the displayed values.  ``probe_ts`` records the
+    newest attempt, whose error/duration/source are overlaid when the values
+    came from an older successful row.
+    """
+    if latest_attempt is None:
+        return None
+    has_values = (
+        latest_attempt.session_pct is not None
+        or latest_attempt.week_pct is not None
+    )
+    displayed = latest_attempt if has_values or latest_success is None else latest_success
+    payload = _serialize_usage_snapshot(displayed)
+    assert payload is not None
+    payload['probe_ts'] = iso_utc(latest_attempt.ts)
+    if displayed is not latest_attempt:
+        payload.update({
+            'agent': getattr(latest_attempt, 'agent', payload['agent']),
+            'source': latest_attempt.source,
+            'duration_ms': latest_attempt.duration_ms,
+            'error': latest_attempt.error,
+        })
+    return payload
+
+
+async def _usage_live_rows(db, agent: str):
+    from csm.models import UsageSnapshot
+
+    latest = (await db.execute(
+        select(UsageSnapshot)
+        .where(UsageSnapshot.agent == agent)
+        .order_by(UsageSnapshot.ts.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    latest_success = None
+    if latest is not None and latest.session_pct is None and latest.week_pct is None:
+        latest_success = (await db.execute(
+            select(UsageSnapshot)
+            .where(
+                UsageSnapshot.agent == agent,
+                or_(
+                    UsageSnapshot.session_pct.is_not(None),
+                    UsageSnapshot.week_pct.is_not(None),
+                ),
+            )
+            .order_by(UsageSnapshot.ts.desc())
+            .limit(1)
+        )).scalar_one_or_none()
+    return latest, latest_success
+
+
 @router.get("/usage-live")
 async def usage_live(
     request: Request,
@@ -317,22 +370,17 @@ async def usage_live(
 
     `agent` param selects which probe's latest snapshot to return.
     Both agents share the same shape (session_pct/session_reset/
-    week_pct/week_reset/tier). Claude parses from `/usage`; codex from
-    `/status`. Codex leaves session_* = None (no 5h window).
+    week_pct/week_reset/tier), 5h window included. Claude parses from
+    `/usage`; Codex reads structured app-server limits with `/status`
+    compatibility fallback.
 
     Returns null-fields if no probe has landed yet plus staleness signals
     so the UI can decide whether to auto-refresh.
     """
-    from csm.models import UsageSnapshot
     async with sm() as db:
-        row = (await db.execute(
-            select(UsageSnapshot)
-            .where(UsageSnapshot.agent == agent)
-            .order_by(UsageSnapshot.ts.desc())
-            .limit(1)
-        )).scalar_one_or_none()
+        row, latest_success = await _usage_live_rows(db, agent)
     return {
-        "latest": _serialize_usage_snapshot(row),
+        "latest": _serialize_usage_live_snapshot(row, latest_success),
         "interval_min": getattr(request.app.state, "usage_scheduler", None)._interval_min
             if hasattr(request.app.state, "usage_scheduler") else 0,
     }
@@ -347,27 +395,20 @@ async def usage_live_refresh(
     """Force a probe outside the scheduled cadence.
 
     `agent` picks which probe to run (`claude` or `codex`). Blocks until
-    the probe finishes (~10-30s for claude, ~20-30s for codex — two
-    /status roundtrips) so the UI can immediately reflect fresh numbers.
+    the probe finishes (normally seconds, but legacy CLI fallbacks can take
+    longer) so the UI can immediately reflect fresh numbers.
     """
     scheduler = getattr(request.app.state, "usage_scheduler", None)
     if scheduler is None:
         raise HTTPException(status_code=503, detail="usage scheduler not initialized")
     result = await scheduler.run_now(source="manual", agent=agent)
     # Read back the just-persisted row so the response shape matches GET.
-    from csm.models import UsageSnapshot
     async with sm() as db:
-        row = (await db.execute(
-            select(UsageSnapshot)
-            .where(UsageSnapshot.agent == agent)
-            .order_by(UsageSnapshot.ts.desc())
-            .limit(1)
-        )).scalar_one_or_none()
-    # Both agents populate week_pct on success. For claude session_pct
-    # is also populated; codex leaves it None.
+        row, latest_success = await _usage_live_rows(db, agent)
+    # A plan may expose only one of the session/week windows.
     return {
         "ok": bool(result.get("week_pct") is not None or result.get("session_pct") is not None),
-        "latest": _serialize_usage_snapshot(row),
+        "latest": _serialize_usage_live_snapshot(row, latest_success),
     }
 
 

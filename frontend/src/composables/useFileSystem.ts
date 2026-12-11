@@ -148,7 +148,9 @@ export function useFileSystem(opts?: { cacheMaxSids?: number }): FileSystem {
   }
 
   function openOssRedirect(uri: string): void {
-    window.open(filesApi.ossRedirectUrl(uri), '_blank', 'noopener,noreferrer')
+    // ossOpenUrl, not the raw redirect: opens the inline reader page when
+    // that reader is healthy, so this panel matches chat + terminal hrefs.
+    window.open(filesApi.ossOpenUrl(uri), '_blank', 'noopener,noreferrer')
   }
 
   return {

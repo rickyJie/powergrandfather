@@ -1,28 +1,22 @@
 <!DOCTYPE html>
-<html lang="en"><head>
+<!-- The mode class goes on <html>, not <body>. The `html, body` rule in
+     preview.css paints BOTH from var(--bg), and <html> is not a descendant
+     of <body> — scoped to body, the embedded palette would repaint every
+     element while leaving the page canvas behind it in the default one,
+     most visible in dark mode where the two are different greys.
+     NB: this file is `str.format`ed, so a literal brace here would be read
+     as a placeholder. Keep prose brace-free. -->
+<html lang="en" class="{root_class}"><head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Declares that both themes are supported, so the browser paints its own
+     canvas in the right one BEFORE this stylesheet applies. Without it an
+     embedded dark-mode preview flashes white on every open. -->
+<meta name="color-scheme" content="light dark">
 <title>{title} · CSM Preview</title>
 <style>
 {style}  {pygments_css}
 </style>
 </head><body>
-<div class="header">
-  <div class="file-icon">{file_icon_svg}</div>
-  <div class="breadcrumb">{breadcrumb_html}</div>
-  <div class="meta-group">
-    {badge_html}
-    <span title="{mtime_abs}">{size} · {mtime_rel}</span>
-  </div>
-  <div class="actions">
-    <button class="btn" type="button" data-copy-path="{path_escaped_attr}" title="Copy path (c)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-      Copy path
-    </button>
-    <a class="btn btn-primary" href="/api/files/raw?path={path_encoded}" download title="Download (d)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-      Download
-    </a>
-  </div>
-</div>
+{header_html}
 <div class="body">

@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { notificationsApi, type NotificationRow } from '../api/notifications'
-import { maybeDesktopNotify } from '../lib/desktopNotify'
+import { cancelDesktopNotify, queueDesktopNotify } from '../lib/desktopNotify'
 import { TickRecorder, reportWsClose, visState } from '../lib/wsDiag'
 import { isConnectionDead } from '../lib/wsLiveness'
 
@@ -238,6 +238,7 @@ export const useNotificationsStore = defineStore('notifications', () => {
         // duplicates and totalUnread doesn't inflate past the server truth.
         const idx = items.value.findIndex(x => x.id === n.id)
         const prevReadAt = idx >= 0 ? items.value[idx].read_at : null
+        const prevBody = idx >= 0 ? items.value[idx].body : null
         if (idx >= 0) {
           const prev = items.value[idx]
           items.value[idx] = n
@@ -315,8 +316,20 @@ export const useNotificationsStore = defineStore('notifications', () => {
         // a re-push that flipped read→unread). No-op unless enabled + granted +
         // secure context + high-signal + app unfocused — so it never fires when
         // the user is looking (the auto-read above owns that case).
-        if (!n.read_at && !n.dismissed_at && (idx < 0 || prevReadAt)) {
-          void maybeDesktopNotify(n)
+        if (!n.read_at && !n.dismissed_at) {
+          if (idx < 0 || prevReadAt) {
+            // Brand-new row, or a re-push that flipped read→unread. A row born
+            // without a body is HELD for a few seconds rather than fired blank
+            // — see queueDesktopNotify.
+            queueDesktopNotify(n)
+          } else if (n.body && !prevBody) {
+            // The body landed on the row we already have. If it is still held,
+            // this fires the one and only popup, with the preview in it.
+            queueDesktopNotify(n, { isBodyUpdate: true })
+          }
+        } else {
+          // Read or dismissed (commonly from the phone) before we ever fired.
+          cancelDesktopNotify(n)
         }
       } catch (_) { /* ignore */ }
     }

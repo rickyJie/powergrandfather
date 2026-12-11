@@ -16,6 +16,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from csm.adapters.inapp_sink import InAppSink
+from csm.backends.base import Capability
 from csm.core.event_stream import EventStream
 from csm.core.events import Event, EventType
 from csm.core.transcript_provenance import is_headless_transcript
@@ -245,7 +246,7 @@ class NotificationBus:
         # won't fast-clear (not in the set) — it just lingers in the bell until
         # read, which is acceptable vs. the per-tool-call DB cost.
         self._sids_pending_permission: set[str] = set()
-        # sid → (last bump ts, producer). MESSAGE_ASSISTANT_DONE is emitted by
+        # sid → (last bump ts, producer, turn_id). MESSAGE_ASSISTANT_DONE is emitted by
         # TWO sources per turn: the hook Stop path (`api/hooks.py`, fires the
         # instant claude finishes) and the JSONL tail (`backends/claude/
         # events.py`, sees stop_reason=end_turn on the next poll). They do NOT
@@ -258,7 +259,9 @@ class NotificationBus:
         # event from the *other* producer inside the window is the same turn.
         # Producer is tracked alongside the ts so the suppression can't chain
         # (a swallowed pair is marked "both", which starts a fresh turn).
-        self._last_assistant_done_bump: dict[str, tuple[datetime, str]] = {}
+        self._last_assistant_done_bump: dict[
+            str, tuple[datetime, str, str | None]
+        ] = {}
         self._assistant_done_dedup_sec = 2.0
         self._cross_source_window_sec = cross_source_window_sec
         # Retention: prune dismissed rows older than `retention_days`, then
@@ -758,6 +761,87 @@ class NotificationBus:
             metadata=meta,
         )
 
+    async def _notify_codex_question(self, csm_sid: str, event: Event) -> None:
+        """Create one actionable notification for a pending Codex question.
+
+        Codex exposes its request_user_input calls as ``pending_choice`` on
+        SESSION_WAITING_INPUT (blocking) or SESSION_TOOL_PROGRESS (async).
+        These events also drive the session status, but previously the
+        notification router only used them to clear stale permission alerts.
+        """
+        payload = event.payload or {}
+        pending = payload.get("pending_choice")
+        if not isinstance(pending, dict):
+            return
+
+        tool = pending.get("tool")
+        if not isinstance(tool, str) or tool.rsplit(".", 1)[-1] not in (
+            "request_user_input",
+            "request_user_input_async",
+        ):
+            return
+
+        tool_id = pending.get("tool_id")
+        if tool_id is None or str(tool_id) == "":
+            return
+        # `/clear` rotates the Codex thread while retaining the same CSM
+        # session row; include the external thread id so a reused call id in a
+        # fresh thread still produces its own notification.
+        question_key = f"{event.session_id or ''}:{tool_id}"
+
+        question_input = pending.get("input")
+        questions = (
+            question_input.get("questions")
+            if isinstance(question_input, dict)
+            else None
+        )
+        question_texts = [
+            str(question.get("question") or question.get("title") or "").strip()
+            for question in questions
+            if isinstance(question, dict)
+            and (question.get("question") or question.get("title"))
+        ] if isinstance(questions, list) else []
+        if question_texts:
+            body = "\n".join(question_texts[:3])
+            if len(question_texts) > 3:
+                body += f"\n… and {len(question_texts) - 3} more"
+            body = body[:1000]
+        else:
+            body = "Codex is waiting for your answer in this session."
+
+        # The rollout tail can replay its last uncheckpointed record after a
+        # crash. Persist the request id in metadata and check it before adding
+        # another row, so a replay cannot create a second alert for one prompt.
+        lock = self._session_locks.setdefault(csm_sid, asyncio.Lock())
+        async with lock:
+            async with self._sm() as db:
+                existing = await db.execute(
+                    select(Notification.id)
+                    .where(
+                        Notification.session_id == csm_sid,
+                        Notification.type == NotificationType.AUTO_NEEDS_REVIEW,
+                        Notification.notif_metadata["codex_question_key"].as_string()
+                        == question_key,
+                    )
+                    .limit(1)
+                )
+                if existing.scalar_one_or_none() is not None:
+                    return
+
+            label = await self._session_label(csm_sid)
+            await self._emit_notification(
+                type=NotificationType.AUTO_NEEDS_REVIEW,
+                title="Codex is waiting for your answer",
+                body=body,
+                session_id=csm_sid,
+                metadata={
+                    "agent": "codex",
+                    "session_title": label or csm_sid[:8],
+                    "codex_question_key": question_key,
+                    "question_count": len(question_texts),
+                },
+            )
+
     async def _route(self, event: Event) -> None:
         # Domain-specific notification sources — each producer emits a
         # dedicated EventType (see `EventType.TOKEN_ALERT_TRIGGERED` etc)
@@ -811,7 +895,11 @@ class NotificationBus:
         ):
             await self._clear_pending_permission_notif(csm_sid)
             # Fall through — the tool-progress / waiting-input / idle
-            # events don't themselves produce a notification in v1.
+            # events don't themselves produce a notification unless this is
+            # a Codex request_user_input call.
+            event_agent = event.payload.get("agent") or event.payload.get("backend")
+            if Capability.ROLLOUT_PROJECTION in self._es.adapter_capabilities(event_agent):
+                await self._notify_codex_question(csm_sid, event)
 
         # H5: claude hook says we're waiting for user permission → high-priority notif.
         if event.type == EventType.SESSION_WAITING_AUTH and csm_sid:
@@ -908,22 +996,73 @@ class NotificationBus:
         # and bumping unread would be a lie the user has to go clear.
         if payload.get("aborted"):
             return
-        event_agent = payload.get("backend")
+        # EventStream injects the adapter-neutral ``agent`` key after scanning;
+        # older derived events used ``backend``.  Prefer the canonical key but
+        # keep the alias for one-release compatibility.
+        event_agent = payload.get("agent") or payload.get("backend")
+        capabilities = self._es.adapter_capabilities(event_agent)
         # Resolve the csm session id without holding the session-lock.
         async with self._sm() as db:
-            direct_stmt = select(Session).where(
-                Session.external_session_id == event.session_id,
-                Session.superseded_by.is_(None),
-                Session.status.in_(_LIVE_SESSION_STATUSES),
-            )
-            if event_agent:
-                direct_stmt = direct_stmt.where(Session.agent == event_agent)
-            res = await db.execute(direct_stmt)
-            # The partial unique index guarantees at most one live owner.
-            # Filtering terminal history here also avoids MultipleResultsFound
-            # for resumed sessions that legitimately reuse an external id.
-            sess = res.scalar_one_or_none()
-            # Fallback for claude session-id rotation (feedback 2026-07-14
+            sess = None
+            # Adapter projection is the authoritative owner resolver: it can
+            # match Codex by the exact rollout path even while repairing a
+            # legacy row whose external id was poisoned by the old cwd
+            # fallback.  Do not re-resolve that event by cwd and mutate the
+            # identity a second time.
+            projected_sid = payload.get("csm_session_id")
+            if isinstance(projected_sid, str) and projected_sid:
+                projected = await db.get(Session, projected_sid)
+                if projected is not None:
+                    if event_agent and projected.agent != event_agent:
+                        log.warning(
+                            "assistant_done projected owner mismatch: sid=%s "
+                            "row_agent=%s event_agent=%s; event dropped",
+                            projected_sid, projected.agent, event_agent,
+                        )
+                        return
+                    if (
+                        projected.superseded_by is not None
+                        or projected.status not in _LIVE_SESSION_STATUSES
+                    ):
+                        log.info(
+                            "assistant_done projected owner is not live: sid=%s; "
+                            "event dropped",
+                            projected_sid,
+                        )
+                        return
+                    rollout_path = payload.get("rollout_path")
+                    if (
+                        Capability.ROLLOUT_PROJECTION in capabilities
+                        and (
+                            not isinstance(rollout_path, str)
+                            or not projected.rollout_path
+                            or projected.rollout_path != rollout_path
+                        )
+                    ):
+                        log.warning(
+                            "assistant_done projected Codex rollout mismatch: "
+                            "sid=%s row=%s event=%s; event dropped",
+                            projected_sid,
+                            projected.rollout_path,
+                            rollout_path,
+                        )
+                        return
+                    sess = projected
+
+            if sess is None:
+                direct_stmt = select(Session).where(
+                    Session.external_session_id == event.session_id,
+                    Session.superseded_by.is_(None),
+                    Session.status.in_(_LIVE_SESSION_STATUSES),
+                )
+                if event_agent:
+                    direct_stmt = direct_stmt.where(Session.agent == event_agent)
+                res = await db.execute(direct_stmt)
+                # The partial unique index guarantees at most one live owner.
+                # Filtering terminal history here also avoids MultipleResultsFound
+                # for resumed sessions that legitimately reuse an external id.
+                sess = res.scalar_one_or_none()
+            # Fallback for Claude session-id rotation (feedback 2026-07-14
             # "PG优化 有新消息但没红点"): if the direct lookup misses, claude
             # rotated its JSONL (compact / clear / auto-fork) and the
             # SessionStart hook that would normally rebind DB.external_session_id
@@ -931,13 +1070,15 @@ class NotificationBus:
             # the newest live INTERACTIVE session in the same cwd, then rebind
             # so future events for this new claude_sid take the fast path.
             #
-            # Ambiguity guard: if multiple live interactive sessions share the
-            # cwd, we pick the most-recently-active one and log a warning —
-            # otherwise a spurious rebind could steal notifications from the
-            # wrong session. In practice users rarely run two claude sessions
-            # in the same directory; when they do, the newest is the one the
-            # user is actively using.
-            if sess is None and event.project_path:
+            # This fallback is Claude-only. Codex identity is the exact
+            # (rollout_path, external_session_id) pair projected upstream;
+            # cwd is never sufficient evidence, even when only one currently
+            # unbound row happens to exist.
+            if (
+                sess is None
+                and event.project_path
+                and Capability.TRANSCRIPT_ROTATION in capabilities
+            ):
                 fallback_conditions = [
                     Session.cwd == event.project_path,
                     Session.type == SessionType.INTERACTIVE,
@@ -957,17 +1098,16 @@ class NotificationBus:
                 if candidates:
                     if len(candidates) > 1:
                         log.warning(
-                            "[assistant_done_rebind] multiple live interactive "
-                            "sessions in cwd=%s; picking newest sid=%s (others: %s)",
+                            "[assistant_done_rebind] ambiguous Claude cwd=%s; "
+                            "candidates=%s; event dropped",
                             event.project_path,
-                            candidates[0].id,
-                            [c.id for c in candidates[1:]],
+                            [c.id for c in candidates],
                         )
+                        return
                     picked = candidates[0]
                     # HIJACK guard: only recover a genuine in-session rotation
-                    # of THIS session's process. If an unrelated claude is just
-                    # sharing the cwd, skip — rebinding would steal a correctly
-                    # pre-bound (`--session-id`) row's external_session_id.
+                    # of THIS Claude process. If an unrelated Claude is just
+                    # sharing the cwd, skip rather than infer ownership.
                     if not _is_rotation_not_hijack(
                         picked.pid,
                         picked.external_session_id,
@@ -985,9 +1125,6 @@ class NotificationBus:
                         return
                     old_cs = picked.external_session_id
                     picked.external_session_id = event.session_id
-                    rollout_path = (event.payload or {}).get("rollout_path")
-                    if rollout_path and not picked.rollout_path:
-                        picked.rollout_path = str(rollout_path)
                     try:
                         await db.commit()
                     except Exception:
@@ -1067,10 +1204,15 @@ class NotificationBus:
             # anywhere below; the branches read this rather than re-deriving it.
             _text = (event.payload or {}).get("assistant_text")
             has_text = isinstance(_text, str) and bool(_text)
+            turn_id_raw = payload.get("turn_id")
+            turn_id = turn_id_raw if isinstance(turn_id_raw, str) and turn_id_raw else None
             prev_bump = self._last_assistant_done_bump.get(sid)
             if prev_bump is not None:
-                prev_ts, prev_source = prev_bump
+                prev_ts, prev_source, prev_turn_id = prev_bump
                 since_prev = (now_pre - prev_ts).total_seconds()
+                distinct_turn = event_agent in {"codex", "opencode", "cursor-agent", "pi"} and bool(
+                    turn_id and prev_turn_id and turn_id != prev_turn_id
+                )
                 # The other producer reporting the SAME turn. Don't create or
                 # merge a second row — just let it improve what we already
                 # showed (the JSONL event carries the authoritative text; the
@@ -1078,7 +1220,8 @@ class NotificationBus:
                 # turn's message, which is why the first of each pair used to
                 # show stale body text).
                 if (
-                    prev_source not in ("both", source)
+                    not distinct_turn
+                    and prev_source not in ("both", source)
                     and since_prev < self._cross_source_window_sec
                 ):
                     if not has_text:
@@ -1101,7 +1244,7 @@ class NotificationBus:
                     # "both" = this turn has now been seen by both producers,
                     # so the next event — whatever its source — is a new turn
                     # and must not be swallowed by this same branch.
-                    self._last_assistant_done_bump[sid] = (now_pre, "both")
+                    self._last_assistant_done_bump[sid] = (now_pre, "both", turn_id)
                     log.info(
                         "[assistant_done_dedup] cross-source sid=%s %s→%s "
                         "since_prev=%.3fs window=%.1fs",
@@ -1120,7 +1263,7 @@ class NotificationBus:
                 # bump getting suppressed for a different reason. Keep the
                 # log at info level so it's visible in csm.log without needing
                 # to raise the whole logger.
-                if since_prev < self._assistant_done_dedup_sec:
+                if not distinct_turn and since_prev < self._assistant_done_dedup_sec:
                     log.info(
                         "[assistant_done_dedup] suppressed sid=%s since_prev=%.3fs window=%.1fs",
                         sid,
@@ -1135,7 +1278,7 @@ class NotificationBus:
                         # wordless report had guessed.
                         await self._absorb_duplicate_assistant_done(sid, event)
                     return
-            self._last_assistant_done_bump[sid] = (now_pre, source)
+            self._last_assistant_done_bump[sid] = (now_pre, source, turn_id)
             # Notifications are decoupled from Session state — we do NOT touch
             # `Session.unread_count` here anymore. The Sessions page no longer
             # renders any "new message" dot; the notification channel (bell +

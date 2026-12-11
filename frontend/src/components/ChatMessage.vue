@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onUnmounted, ref, watch } from 'vue'
 import { renderMarkdown } from '../lib/markdown'
+import { ossGatesEpoch } from '../lib/ossLink'
 
 const props = defineProps<{
   role: 'user' | 'assistant' | 'system'
@@ -50,6 +51,16 @@ watch(
   },
   { immediate: true },
 )
+
+// OSS link gates (configured host, base URL, reader health) can move AFTER
+// this bubble rendered — `/api/version` and the reader status are fetched
+// post-mount, and messages restored with the session render before either
+// answers. renderMarkdown reads the gates per call, so a re-render on epoch
+// change re-bakes hrefs (s3:// linkified, OSS URLs through the reader).
+watch(ossGatesEpoch, () => {
+  if (pendingRender !== null) return // queued render already reads fresh gates
+  renderNow()
+})
 
 onUnmounted(() => {
   if (pendingRender !== null) clearTimeout(pendingRender)

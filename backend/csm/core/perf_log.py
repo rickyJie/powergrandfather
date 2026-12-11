@@ -29,11 +29,12 @@ import json
 import logging
 import os
 import time
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
 from starlette.middleware.base import BaseHTTPMiddleware
+
+from csm.config import settings
 
 _ROLLUP_INTERVAL_SEC = 60.0
 _MAX_SAMPLES_PER_PATH = 1024
@@ -78,7 +79,13 @@ def _logger() -> logging.Logger:
     lg.propagate = False  # don't echo into the root csm handler / csm.log
     if not lg.handlers:
         try:
-            fh = logging.FileHandler(Path.cwd() / "perf.log", encoding="utf-8")
+            # project_root, NOT Path.cwd(): the backend is normally started
+            # from the repo root by scripts/start.sh, but anything that boots
+            # uvicorn from another directory (tests, wrappers, manual runs)
+            # would otherwise scatter perf.log files across the filesystem.
+            fh = logging.FileHandler(
+                settings.project_root / "perf.log", encoding="utf-8"
+            )
             fh.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
             lg.addHandler(fh)
         except OSError:

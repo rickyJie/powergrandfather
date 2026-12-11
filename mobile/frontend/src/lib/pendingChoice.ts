@@ -69,22 +69,17 @@ export interface ChoiceStep {
   /** Multi-select questions render checkboxes: Space toggles, "Next" advances,
    *  instead of a single Enter picking-and-advancing. */
   multiSelect: boolean;
+  freeText?: boolean;
 }
 
 export interface PendingChoice {
-  kind: "ask" | "plan";
+  kind: "ask" | "plan" | "codex";
   toolId: string;
+  initialStep?: number;
   /** One entry per sub-question. `plan` always has exactly one step. Only a
    *  multi-question (`steps.length > 1`) AskUserQuestion has the trailing
    *  Submit screen — track that in ChatView via the step cursor. */
   steps: ChoiceStep[];
-}
-
-interface ToolStart {
-  type: "tool_use_start";
-  tool: string;
-  tool_id: string;
-  input: unknown;
 }
 
 /** Server-sent picker, captured from the PreToolUse hook.
@@ -101,6 +96,7 @@ export interface ServerPendingChoice {
   input: unknown;
   tool_id?: string | null;
   ts?: string;
+  step?: number;
 }
 
 /** Build a panel from the hook payload. Same parsing as the transcript path —
@@ -115,7 +111,8 @@ export function pendingChoiceFromServer(
   // transcript's real id would rewind a half-answered picker to question 1.
   // Older CLIs do not put a tool id in the hook payload, so synthesise one.
   const id = pc.tool_id || `hook:${pc.tool}:${pc.ts ?? ""}`;
-  return buildChoice(pc.tool, id, pc.input);
+  const choice = buildChoice(pc.tool, id, pc.input);
+  return choice?.kind === "codex" ? { ...choice, initialStep: pc.step ?? 0 } : choice;
 }
 
 export function detectPendingChoice(
@@ -123,18 +120,21 @@ export function detectPendingChoice(
 ): PendingChoice | null {
   const answered = new Set<string>();
   for (const e of events) {
-    if (e.type === "tool_use_result") answered.add(e.tool_id);
+    if (e.type === "tool_use_result" && e.pending_resolved !== false) answered.add(e.tool_id);
   }
-  // The most recent tool_use is what's blocking now; only it matters.
-  let last: ToolStart | null = null;
+  let latestTool = -1;
   for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].type === "tool_use_start") {
-      last = events[i] as ToolStart;
-      break;
+    if (events[i].type === "tool_use_start") { latestTool = i; break; }
+  }
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.type === "system_note" && event.text.startsWith("[turn ")) return null;
+    if (event.type === "tool_use_start" && !answered.has(event.tool_id)) {
+      const choice = buildChoice(event.tool, event.tool_id, event.input);
+      if (choice && (choice.kind === "codex" || i === latestTool)) return choice;
     }
   }
-  if (!last || answered.has(last.tool_id)) return null;
-  return buildChoice(last.tool, last.tool_id, last.input);
+  return null;
 }
 
 function buildChoice(
@@ -143,6 +143,25 @@ function buildChoice(
   rawInput: unknown
 ): PendingChoice | null {
   const last = { tool, tool_id: toolId, input: rawInput };
+  if (["request_user_input", "request_user_input_async"].includes(tool.split(".").pop() ?? "")) {
+    const input = rawInput as { questions?: Array<{
+      question?: string; title?: string;
+      options?: Array<string | { label?: string; description?: string }>;
+    }> } | undefined;
+    const steps: ChoiceStep[] = (input?.questions ?? []).map((q) => ({
+      question: q.question || q.title || "Your answer",
+      multiSelect: false,
+      freeText: !q.options?.length,
+      // Codex 0.157.1's digit shortcuts select AND advance; its final
+      // question submits directly without Claude's extra review screen.
+      options: (q.options ?? []).slice(0, 9).map((o, idx) => ({
+        label: typeof o === "string" ? o : o.label || `Option ${idx + 1}`,
+        desc: typeof o === "string" ? undefined : o.description,
+        keys: String(idx + 1),
+      })),
+    }));
+    return steps.length ? { kind: "codex", toolId, steps } : null;
+  }
   if (last.tool === "AskUserQuestion") {
     const input = last.input as
       | {

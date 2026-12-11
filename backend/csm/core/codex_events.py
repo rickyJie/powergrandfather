@@ -27,7 +27,70 @@ from datetime import UTC, datetime
 from typing import Any
 
 from csm.adapters.jsonl_tail import CodexRawRecord
+from csm.core.codex_messages import codex_question_replies, visible_codex_message
+from csm.core.codex_results import decode_codex_result
 from csm.core.events import Event, EventType
+
+
+def is_codex_async_choice(choice: dict[str, Any]) -> bool:
+    return choice.get("tool") == "request_user_input_async" and choice.get("isBlocking") is False
+
+
+def recover_codex_async_choices(
+    path: str, offset: int, question_ids: set[str],
+) -> tuple[dict[str, bool], set[str]]:
+    """Recover turn boundaries for persisted questions from the consumed rollout prefix."""
+    questions: dict[str, bool] = {}
+    superseded: set[str] = set()
+    turn_id = None
+    ids = tuple(question_id.encode() for question_id in question_ids)
+    try:
+        with open(path, "rb") as rollout:
+            while offset > 0:
+                line = rollout.readline(offset)
+                offset -= len(line)
+                if not line.endswith(b"\n"):
+                    break
+                if (b'"task_started"' not in line and b'"user_message"' not in line
+                        and b'"user"' not in line and not any(i in line for i in ids)):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                kind = payload.get("type")
+                if obj.get("type") == "event_msg" and kind == "task_started":
+                    new_turn = payload.get("turn_id")
+                    if not new_turn or new_turn != turn_id:
+                        questions = dict.fromkeys(questions, True)
+                    turn_id = new_turn
+                elif obj.get("type") == "response_item" and kind in ("function_call", "custom_tool_call"):
+                    call_id = payload.get("call_id")
+                    if isinstance(call_id, str) and call_id in question_ids:
+                        questions.setdefault(call_id, False)
+                elif any(questions.values()):
+                    if obj.get("type") == "event_msg" and kind == "user_message":
+                        text, replies = codex_question_replies(str(payload.get("message") or ""))
+                    elif obj.get("type") == "response_item" and kind == "message" and payload.get("role") == "user":
+                        message = visible_codex_message(payload) or {}
+                        if message.get("turn_id") and turn_id and message["turn_id"] != turn_id:
+                            continue
+                        text, replies = message.get("text", ""), message.get("question_replies")
+                    else:
+                        continue
+                    if text.strip() and not replies:
+                        superseded.update(question_id for question_id, older in questions.items() if older)
+                        if superseded == question_ids:
+                            break
+    except OSError:
+        return {}, set()
+    return questions, superseded
+
 
 # Codex tool calls that carry no user-meaningful "what is it doing right now"
 # signal. `wait` / `wait_agent` are codex polling a command it already started,
@@ -263,8 +326,8 @@ def derive_codex_events(record: CodexRawRecord) -> Iterable[Event]:
 
     Return type is an iterable (generator) so callers can `yield from` or
     `list(...)`. Empty for records that don't map to a domain event
-    (world_state, turn_context, response_item — the latter overlaps with
-    event_msg::agent_message which we already surface).
+    (world_state, turn_context, assistant message content). task_started is
+    authoritative for turn state; tool results close only their matched call.
     """
     obj = record.obj
     top_type = obj.get("type")
@@ -298,12 +361,19 @@ def derive_codex_events(record: CodexRawRecord) -> Iterable[Event]:
     if top_type == "response_item" and payload_type in (
         "function_call", "custom_tool_call"
     ):
-        mapped = _codex_tool_progress(payload)
+        mapped = codex_tool_call(payload)
         if mapped is None:
             return
-        tool_name, hint = mapped
+        tool_name, tool_input = mapped
+        hint = _first_hint(tool_input)
+        is_question = tool_name.rsplit(".", 1)[-1] in (
+            "request_user_input", "request_user_input_async"
+        )
+        blocking = is_question and tool_input.get(
+            "isBlocking", tool_input.get("is_blocking", not tool_name.endswith("_async"))
+        ) is not False
         yield Event(
-            type=EventType.SESSION_TOOL_PROGRESS,
+            type=EventType.SESSION_WAITING_INPUT if blocking else EventType.SESSION_TOOL_PROGRESS,
             ts=ts,
             session_id=record.codex_session_id,
             project_path=record.project_path,
@@ -313,23 +383,76 @@ def derive_codex_events(record: CodexRawRecord) -> Iterable[Event]:
                 "tool_hint": hint,
                 "call_id": payload.get("call_id"),
                 "rollout_path": record.rollout_path,
+                "pending_choice": {
+                    "tool": tool_name.rsplit(".", 1)[-1],
+                    "tool_id": payload.get("call_id"),
+                    "input": tool_input,
+                    "isBlocking": blocking,
+                } if is_question else None,
             },
             source_offset=record.byte_offset,
         )
         return
 
+    if top_type == "response_item" and payload_type in (
+        "function_call_output", "custom_tool_call_output"
+    ):
+        output = decode_codex_result(payload.get("output"))
+        yield Event(
+            type=EventType.TOOL_COMPLETED, ts=ts,
+            session_id=record.codex_session_id, project_path=record.project_path,
+            payload={"backend": "codex", "call_id": payload.get("call_id"),
+                     "output": output, "rollout_path": record.rollout_path},
+            source_offset=record.byte_offset,
+        )
+        return
+
     if top_type != "event_msg":
+        if top_type == "response_item" and payload_type == "message":
+            message = visible_codex_message(payload)
+            if message and message["type"] == "user_message":
+                yield Event(
+                    type=EventType.MESSAGE_USER_SENT, ts=ts,
+                    session_id=record.codex_session_id, project_path=record.project_path,
+                    payload={**message, "backend": "codex", "rollout_path": record.rollout_path},
+                    source_offset=record.byte_offset,
+                )
         # world_state / turn_context / other response_items → no domain event
+        return
+
+    if payload_type == "task_started":
+        yield Event(
+            type=EventType.SESSION_TURN_STARTED, ts=ts,
+            session_id=record.codex_session_id, project_path=record.project_path,
+            payload={"backend": "codex", "turn_id": payload.get("turn_id"),
+                     "rollout_path": record.rollout_path},
+            source_offset=record.byte_offset,
+        )
+        return
+
+    if payload_type == "request_user_input":
+        blocking = payload.get("isBlocking", True) is not False
+        yield Event(
+            type=EventType.SESSION_WAITING_INPUT if blocking else EventType.SESSION_TOOL_PROGRESS,
+            ts=ts, session_id=record.codex_session_id, project_path=record.project_path,
+            payload={"backend": "codex", "turn_id": payload.get("turn_id"),
+                     "tool_name": "request_user_input", "call_id": payload.get("call_id"),
+                     "rollout_path": record.rollout_path,
+                     "pending_choice": {"tool": "request_user_input", "tool_id": payload.get("call_id"),
+                                        "input": payload, "isBlocking": blocking}},
+            source_offset=record.byte_offset,
+        )
         return
 
     # -- event_msg::user_message → MESSAGE_USER --
     if payload_type == "user_message":
+        text, replies = codex_question_replies(str(payload.get("message", "")))
         yield Event(
             type=EventType.MESSAGE_USER_SENT,
             ts=ts,
             session_id=record.codex_session_id,
             project_path=record.project_path,
-            payload={"text": payload.get("message", ""), "backend": "codex"},
+            payload={"text": text, "backend": "codex", "question_replies": replies},
             source_offset=record.byte_offset,
         )
         return
@@ -449,7 +572,7 @@ def derive_codex_events(record: CodexRawRecord) -> Iterable[Event]:
         )
         return
 
-    # task_started / agent_message (non-final) / turn_aborted etc:
+    # agent_message (non-final) and other telemetry:
     # not surfaced as CSM events in this pass. Extending is straightforward.
     return
 

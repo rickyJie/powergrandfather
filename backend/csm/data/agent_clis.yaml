@@ -1,8 +1,8 @@
-# Agent CLI catalogue — session module only.
+# Agent CLI catalogue — managed session launch profiles.
 #
 # WHAT THIS IS
-#   A curated list of coding-agent CLIs that CSM's *session* module can spawn
-#   in a PTY. Detection is `which(bin)` against this list, not a scan of PATH:
+#   A curated list of coding-agent CLIs that CSM's session module can spawn.
+#   Detection is `which(bin)` against this list, not a scan of PATH:
 #   scanning PATH yields thousands of binaries and tells you nothing about how
 #   to launch one, what to label it, or what it can't do. That metadata only
 #   comes from a list. The cost is that a CLI missing from here is invisible —
@@ -29,11 +29,10 @@
 #   id        stable key; also the value stored in Session.agent for `external`
 #   label     display name
 #   kind      external | launcher
-#             external — replaces the agent entirely. Pure PTY: no message
-#                        stream, no resume, no usage. Modelled as a registry
-#                        adapter with an EMPTY capability set, so it is skipped
-#                        by the scan_events() fan-out instead of relying on a
-#                        non-colliding artifact glob.
+#             external — replaces the agent entirely. The default argv is
+#                        legacy PTY; optional profiles can add ACP structured
+#                        chat, history and resume. The legacy adapter has an
+#                        empty capability set, so scan_events() skips it.
 #             launcher — wraps a core agent, keeping every capability. Modelled
 #                        as an argv -> argv decorator, not an adapter, because
 #                        an adapter would have to restate the wrapped agent's
@@ -45,6 +44,9 @@
 #   detect    optional extra evidence (config dirs) — presence hints the CLI is
 #             installed even when the binary is not on the backend's PATH
 #   caveat    shown at the point of selection, not after
+#   profiles  optional versioned runtime profiles. Existing clients ignore
+#             these and keep using argv; new clients can select structured
+#             transports without a hard-coded adapter.
 #
 version: 1
 updated: 2026-08-31
@@ -94,7 +96,54 @@ clis:
     # says `@opencode-ai/cli`. The BINARY is `opencode` either way, and the
     # binary is the only field detection uses.
     install: {npm: "@opencode-ai/cli", brew: "anomalyco/tap/opencode"}
+    detect: {paths: ["~/.opencode"]}
     confidence: high
+    profiles:
+      - id: acp-v1
+        label: Structured chat (ACP)
+        schema_version: 1
+        control: acp
+        events: acp
+        command: ["{bin}", "acp"]
+        recommended: false
+        features:
+          - structured_messages
+          - history
+          - live_deltas
+          - tools
+          - plans
+          - interactions.permission
+          - interactions.elicitation
+          - cancel_turn
+          - resume
+      - id: terminal-v1
+        label: Terminal (compatible)
+        schema_version: 1
+        control: pty
+        events: none
+        command: ["{bin}"]
+        recommended: true
+        features: [raw_terminal, resume]
+
+  - id: pi
+    label: Pi Agent
+    kind: external
+    bin: [pi]
+    argv: ["{bin}"]
+    vendor: Earendil Works
+    homepage: https://github.com/earendil-works/pi
+    install: {npm: "@earendil-works/pi-coding-agent"}
+    detect: {paths: ["~/.pi/agent"]}
+    confidence: high
+    profiles:
+      - id: terminal-v1
+        label: Native terminal
+        schema_version: 1
+        control: pty
+        events: none
+        command: ["{bin}"]
+        recommended: true
+        features: [raw_terminal, resume]
 
   - id: aider
     label: Aider
@@ -107,6 +156,78 @@ clis:
     detect: {paths: ["~/.aider.conf.yml"]}
     confidence: high
 
+  - id: dsh
+    label: DeepSeek Harness
+    kind: external
+    # The default IS the terminal profile, because that is what the desktop
+    # wants: `useCreateSessionForm` filters profiles to `control === 'pty'`
+    # and falls back to the adapter's `default_argv()` for the Command box.
+    # A bare `dsh` would be a command guaranteed to fail ("--profile <name>
+    # is required"), so the default carries the terminal profile explicitly.
+    # The mobile client instead selects the ACP profile by its own filter and
+    # never reads this field.
+    bin: [dsh]
+    argv: ["{bin}", "--profile", "tui"]
+    vendor: DeepSeek (official)
+    homepage: https://github.com/deepseek-ai/deepseek-harness
+    install:
+      npm: "@deepseek-ai/dsh"
+      # The terminal UI is NOT part of the core package. It is a community
+      # plugin mounted as its own profile, and without it `--profile tui`
+      # fails with "profile tui does not exist".
+      sh: "dsh plugin --profile tui add @deepseek-harness-tui/dsh-tui"
+    detect: {paths: ["~/.dsh", "~/.dsh/profiles/tui"]}
+    confidence: high   # official repo + npm package, both verified 2026-11-11
+    caveat: >-
+      Terminal mode needs the dsh-TUI plugin (the `sh` install line above);
+      the core package has no terminal UI of its own. Resume works in BOTH
+      modes: the terminal profile is reopened with `--resume <id>`, and the ACP
+      profile through `sessionCapabilities.resume`. The terminal profile's
+      native session id is NOT pre-assignable — `--session-id` is accepted but
+      ignored, the CLI generates its own uuid — so it is bound after spawn from
+      ~/.dsh/storages/session_projcache/sessions/. Needs Node >= 24.9: its
+      entrypoint is guarded by `import.meta.main`, which is undefined before
+      Node 24.2, so an older node exits 0 having printed NOTHING. Pin the
+      interpreter (a wrapper resolving a node >= 24) rather than relying on the
+      PATH of whatever spawned it.
+    profiles:
+      - id: terminal-v1
+        label: Terminal (dsh-TUI)
+        schema_version: 1
+        control: pty
+        events: none
+        command: ["{bin}", "--profile", "tui"]
+        recommended: true
+        # The TUI is a full-screen app: alternate screen, synchronized
+        # updates, mouse reporting. It is a real terminal session, and its
+        # scrollback behaves accordingly.
+        features: [raw_terminal, resume]
+      - id: acp-v1
+        label: Structured chat (ACP)
+        schema_version: 1
+        control: acp
+        events: acp
+        command: ["{bin}", "--profile", "acp"]
+        recommended: false
+        # Only what the agent actually emits. Verified against
+        # @deepseek-ai/dsh-acp 0.2.2-rc.1: the session/update kinds it sends
+        # are agent_message_chunk, agent_thought_chunk, tool_call,
+        # tool_call_update, config_option_update and usage_update — there is
+        # no `plan` update at all, so PLANS would be a claim the UI then waits
+        # on forever.
+        #
+        # `history` is absent because `session/resume` restores the agent's
+        # state WITHOUT replaying turns, so no updates arrive to project. That
+        # is not a gap in the client: an ACP session reopened this way
+        # genuinely has nothing to backfill.
+        features:
+          - structured_messages
+          - live_deltas
+          - tools
+          - interactions.permission
+          - cancel_turn
+          - resume
+
   - id: deepcode
     label: Deep Code (DeepSeek)
     kind: external
@@ -118,9 +239,8 @@ clis:
     confidence: high   # install cmd + binary taken from DeepSeek's own API docs
     caveat: >-
       NOT an official DeepSeek product. DeepSeek lists it as a community
-      integration and its support team will not troubleshoot it. An official
-      DeepSeek harness ("DeepSeek Code") is reported as in-progress but
-      unreleased as of 2026-08-31 — add it here when it ships.
+      integration and its support team will not troubleshoot it. For the
+      OFFICIAL harness use the `dsh` entry above (shipped 2026-08-13).
       Alternatives in the same niche, not catalogued because they are less
       attested: `dsc` (deepseekcode, single Go binary) and DeepSeek-TUI.
 
@@ -182,6 +302,32 @@ clis:
     homepage: https://cursor.com
     install: {sh: "curl https://cursor.com/install -fsS | bash"}
     confidence: high
+    profiles:
+      - id: acp-v1
+        label: Structured chat (ACP)
+        schema_version: 1
+        control: acp
+        events: acp
+        command: ["{bin}", "acp"]
+        recommended: false
+        features:
+          - structured_messages
+          - history
+          - live_deltas
+          - tools
+          - plans
+          - interactions.permission
+          - interactions.elicitation
+          - cancel_turn
+          - resume
+      - id: terminal-v1
+        label: Terminal (compatible)
+        schema_version: 1
+        control: pty
+        events: none
+        command: ["{bin}"]
+        recommended: true
+        features: [raw_terminal, resume]
 
   - id: droid
     label: Droid

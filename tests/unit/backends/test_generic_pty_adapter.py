@@ -68,6 +68,13 @@ def test_build_argv_passes_a_foreign_argv_straight_through():
     assert result.argv == ["bash", "-i"]
 
 
+def test_build_argv_preserves_a_resolved_terminal_profile_command():
+    result = _adapter(binary="/opt/aider").build_argv(
+        base_argv=["/opt/aider", "--read-only"], cwd="/repo"
+    )
+    assert result.argv == ["/opt/aider", "--read-only"]
+
+
 def test_build_argv_never_appends_the_initial_prompt():
     """Unlike claude/codex, a trailing positional here means nothing known.
 
@@ -102,6 +109,28 @@ def test_probe_does_not_guess_at_authentication():
     assert st.installed is True
     assert st.authenticated is True
     assert st.usable is True
+
+
+def test_probe_detects_cli_installed_after_adapter_started(tmp_path, monkeypatch):
+    """Known catalogue entries stay live across installs without a restart."""
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(empty_path))
+    spec = CliSpec(
+        id="latecli", label="Late CLI", kind="external",
+        bins=("latecli",), argv=("{bin}",),
+    )
+    adapter = GenericPtyAdapter(spec, binary=None)
+    assert adapter.probe().installed is False
+
+    binary = tmp_path / ".latecli" / "bin" / "latecli"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+
+    assert adapter.probe().installed is True
+    assert adapter.default_argv() == str(binary)
 
 
 def test_scan_events_is_empty_and_glob_cannot_match_another_adapter():

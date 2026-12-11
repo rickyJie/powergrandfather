@@ -10,7 +10,11 @@ const routes: RouteRecordRaw[] = [
   { path: '/automation', component: () => import('./views/AutomationRuns.vue'), meta: { title: 'Automation' } },
   { path: '/tokens', component: () => import('./views/Tokens.vue'), meta: { title: 'Tokens' } },
   { path: '/budgets', component: () => import('./views/Budgets.vue'), meta: { title: 'Budgets' } },
-  { path: '/sync', redirect: { path: '/settings', query: { section: 'sync' } } },
+  // /sync retired 2026-08-04, /memory retired 2026-09-23: both live in the
+  // Settings > Sync panel now. Old bookmarks redirect via query-param, which
+  // also selects the tab.
+  { path: '/sync', redirect: '/settings?section=sync' },
+  { path: '/memory', redirect: '/settings?section=sync&tab=memory' },
   { path: '/settings', component: () => import('./views/Settings.vue'), meta: { title: 'Settings' } },
   { path: '/:pathMatch(.*)*', component: () => import('./views/NotFound.vue'), meta: { title: 'Not Found' } },
 ]

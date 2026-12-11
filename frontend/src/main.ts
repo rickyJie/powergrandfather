@@ -3,7 +3,7 @@ import { createPinia } from 'pinia'
 import App from './App.vue'
 import { router } from './router'
 import { initPerfConsole } from './lib/perfLog'
-import { setOssConfigured } from './lib/ossLink'
+import { setOssBaseUrl, setOssConfigured } from './lib/ossLink'
 import { apiFetch } from './api/client'
 import './style.css'
 
@@ -67,7 +67,10 @@ if (
   apiFetch('/api/version')
     .then((r) => (r.ok ? r.json() : null))
     .then((d) => {
-      if (d) setOssConfigured(Boolean(d.oss_configured))
+      if (d) {
+        setOssConfigured(Boolean(d.oss_configured))
+        setOssBaseUrl(String(d.oss_base_url || ''))
+      }
     })
     .catch(() => {
       /* offline / backend down — leave the gate closed */

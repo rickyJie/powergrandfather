@@ -4,7 +4,7 @@ import { computed, ref, watch } from 'vue'
 const props = defineProps<{
   tool: string
   input: any
-  result: { ok: boolean; preview: string } | null
+  result: { ok: boolean | null; preview: string } | null
   ts: string
 }>()
 
@@ -22,6 +22,7 @@ watch(
 
 const statusColor = computed(() => {
   if (!props.result) return 'pending'
+  if (props.result.ok === null) return 'returned'
   return props.result.ok ? 'ok' : 'fail'
 })
 
@@ -91,6 +92,7 @@ const summary = computed(() => {
       <span v-if="!result" class="badge pending">
         <span class="spin">⟳</span> running
       </span>
+      <span v-else-if="result.ok === null" class="badge">returned</span>
       <span v-else-if="result.ok" class="badge ok">done</span>
       <span v-else class="badge fail">error</span>
     </button>
@@ -100,7 +102,7 @@ const summary = computed(() => {
         <pre class="mono">{{ inputPretty }}</pre>
       </div>
       <div v-if="result" class="section">
-        <div class="label">{{ result.ok ? 'result' : 'error' }}</div>
+        <div class="label">{{ result.ok === false ? 'error' : 'result' }}</div>
         <pre class="mono">{{ resultDisplay }}</pre>
         <button
           v-if="resultTruncated"

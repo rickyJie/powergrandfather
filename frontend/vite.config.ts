@@ -7,9 +7,14 @@ export default defineConfig({
   plugins: [
     vue(),
     VitePWA({
-      // Never reload a live terminal behind the user's back.  The UI exposes
-      // an explicit update action through PwaStatus.vue instead.
-      registerType: 'prompt',
+      // autoUpdate: a new build's SW activates (skipWaiting) the moment the
+      // browser sees it, so the NEXT navigation serves the new bundle — a
+      // stale precache can never pin the app to old code (the 2026-11-21
+      // incident: 'prompt' waited for a confirmation nobody gave, and every
+      // reload still served yesterday's JS). We still never reload a live
+      // terminal behind the user's back: PwaStatus.vue listens for
+      // controllerchange and offers an explicit reload button instead.
+      registerType: 'autoUpdate',
       manifest: {
         id: '/',
         name: 'PowerGrandFather',

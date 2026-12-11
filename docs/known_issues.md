@@ -1,4 +1,4 @@
-# Known limits and deferred work (v0.10.2)
+# Known limits and deferred work (v0.13.0)
 
 This page describes the current public snapshot. It is intentionally narrower
 than a general-purpose agent platform.
@@ -22,7 +22,7 @@ than a general-purpose agent platform.
 ## Operational limits
 
 - **Public CI currently covers Ubuntu only.** macOS and Windows are not part of
-  the v0.10.2 compatibility guarantee.
+  the v0.13.0 compatibility guarantee.
 - **mypy is not run in CI.** It remains an optional development dependency.
 - **No Docker or systemd packaging.** Use `scripts/dev.sh` or
   `scripts/start.sh`.

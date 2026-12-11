@@ -60,3 +60,92 @@ describe("renderMarkdown", () => {
     expect(fileTargetFromHref("https://example.com/report.md")).toBeNull();
   });
 });
+
+/**
+ * Paths claude PRINTS rather than links. The desktop gets these from the xterm
+ * link providers, which scan raw terminal lines; the phone has no terminal, so
+ * without this rule a path in prose was inert text and the only way to open it
+ * was to retype it somewhere else.
+ */
+describe("bare file paths in prose", () => {
+  it.each([
+    "报告 s3://example-bucket/reports/index.html。",
+    "报告 `s3://example-bucket/reports/index.html`",
+    "[报告](s3://example-bucket/reports/index.html)",
+  ])("opens an OSS report in the same preview as local files", async (message) => {
+    const html = await renderMarkdown(message);
+    expect(html).toContain('href="/api/files/oss/view/example-bucket/reports/index.html"');
+    expect(html).toContain('data-file-path="s3://example-bucket/reports/index.html"');
+    expect(html).not.toContain('target="_blank"');
+  });
+
+  it("links an absolute path printed in a sentence", async () => {
+    const html = await renderMarkdown(
+      "• 完整文件路径：\n\n  /srv/reports/run-2026-09/index.html",
+    );
+
+    expect(html).toContain(
+      'data-file-path="/srv/reports/run-2026-09/index.html"',
+    );
+    expect(html).not.toContain('target="_blank"');
+  });
+
+  it("carries a :line suffix through to the preview target", async () => {
+    const html = await renderMarkdown("see backend/csm/api/files.py:32 for the branch");
+
+    expect(html).toContain('data-file-path="backend/csm/api/files.py"');
+    expect(html).toContain('data-file-line="32"');
+  });
+
+  it("keeps the surrounding prose intact", async () => {
+    const html = await renderMarkdown("open ~/.zshrc.local then restart");
+
+    expect(html).toContain("open ");
+    expect(html).toContain(" then restart");
+    expect(html).toContain('data-file-path="~/.zshrc.local"');
+  });
+
+  it("links a path written as inline code, keeping the code span", async () => {
+    const html = await renderMarkdown("edit `backend/csm/api/files.py` first");
+
+    expect(html).toMatch(/<a[^>]*data-file-path="backend\/csm\/api\/files\.py"[^>]*>\s*<code>/);
+  });
+
+  it("leaves an inline code span that is not purely a path alone", async () => {
+    const html = await renderMarkdown("run `pytest tests/unit/test_files_api.py -k embed`");
+
+    expect(html).not.toContain("data-file-path");
+  });
+
+  it("does NOT touch paths inside a fenced code block", async () => {
+    const html = await renderMarkdown("```bash\ncat /etc/hosts.conf\n```");
+
+    // A fence is a block token rendered from Shiki's markup — an anchor
+    // spliced in there would break the highlighting, not just the layout.
+    expect(html).not.toContain("data-file-path");
+  });
+
+  it("does not nest an anchor inside a link the author wrote", async () => {
+    const html = await renderMarkdown("[the report](/repo/out/report.md)");
+
+    // One anchor, not an anchor wrapping an anchor.
+    expect(html.match(/<a /g)?.length).toBe(1);
+    expect(html).toContain('data-file-path="/repo/out/report.md"');
+  });
+
+  it("does not mistake a URL path for a file path", async () => {
+    const html = await renderMarkdown("fetched from https://example.com/static/app.js today");
+
+    expect(html).not.toContain("data-file-path");
+    expect(html).toContain('target="_blank"');
+  });
+
+  it("refuses an app route that looks like a file, rather than linking it", async () => {
+    // `/api/x.json` would pass the path regex but `fileTargetFromHref` rejects
+    // app routes — and a plain anchor here would NAVIGATE OUT of the chat.
+    const html = await renderMarkdown("GET /api/sessions.json returns the list");
+
+    expect(html).not.toContain("data-file-path");
+    expect(html).not.toContain("<a ");
+  });
+});

@@ -19,8 +19,8 @@ android {
         // modern WebView APIs without conditional code.
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "0.7.0"
+        versionCode = 25
+        versionName = "0.8.4"
     }
 
     // Release signing. The key that signs the published APK is deliberately

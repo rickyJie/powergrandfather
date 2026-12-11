@@ -1,5 +1,5 @@
 import { pollGet } from './client'
-import { ossRedirectUrl } from '../lib/ossLink'
+import { ossOpenUrl } from '../lib/ossLink'
 
 export interface FileTouch {
   id: number
@@ -25,7 +25,9 @@ export const filesApi = {
   },
   // Single definition, shared with the markdown renderer — the terminal
   // matcher and a chat bubble must produce the same href for the same URI.
-  ossRedirectUrl,
+  // `ossOpenUrl` (not the raw redirect builder): it routes to the inline
+  // OSS reader while that reader is healthy, so every surface flips together.
+  ossOpenUrl,
   recent: async (sid: string, limit = 50): Promise<{ count: number; items: FileTouch[] }> => {
     // pollGet: loaded on session open — fast-fail 8s + fresh-connection retry so
     // a wedged tunnel connection doesn't hang the connect (see client.ts).

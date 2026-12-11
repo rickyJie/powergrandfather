@@ -134,6 +134,18 @@ class FakeAdapter:
     ) -> None:
         raise NotImplementedError("FakeAdapter has no sync support.")
 
+    # ---- long-term memory store (v3) ----
+    def memory_store_root(self, project_cwd: str | None) -> Path | None:  # noqa: ARG002
+        return None
+
+    def write_memory_store(
+        self, entries: list[Any], *, project_cwd: str | None,  # noqa: ARG002
+    ) -> dict[str, Any]:
+        raise NotImplementedError("FakeAdapter has no memory store.")
+
+    def read_memory_store(self, project_cwd: str | None) -> list[Any]:  # noqa: ARG002
+        return []
+
     async def mcp_add(
         self,
         name: str,

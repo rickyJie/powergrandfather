@@ -34,8 +34,15 @@ export function useCreateSessionForm() {
   const explicitAgent = ref<string | null>(null)  // null = follow user default
   const argv = ref('')
   const argvDirty = ref(false)
+  const profileId = ref<string | null>(null)
   const effectiveAgent = useEffectiveAgent(explicitAgent)
   const backend = useBackend(effectiveAgent)
+  const terminalProfiles = computed(() => backend.value?.runtime_profiles?.filter(
+    profile => profile.control === 'pty',
+  ) ?? [])
+  const selectedProfile = computed(() => terminalProfiles.value.find(
+    profile => profile.id === profileId.value,
+  ))
 
   // Launcher is ORTHOGONAL to agent: it wraps the same agent binary in a
   // gateway (stepcode -> codex/claude), so the session keeps every capability.
@@ -44,6 +51,12 @@ export function useCreateSessionForm() {
   // first makes the adapter see a foreign argv[0] and silently drop its
   // sandbox / permission / reasoning flags.
   const launcher = ref<string | null>(null)
+
+  // Claude Code's background mode (/background, Ctrl+B mid-tool) moves the
+  // conversation to Claude's own daemon, where CSM's hooks and transcript
+  // binding cannot follow — the row reads "waiting for input" while it works.
+  // Off unless asked for, and only meaningful for claude.
+  const allowBackground = ref(false)
 
   // When the effective agent changes AND the user hasn't manually edited
   // argv, reset argv to the backend-declared default. Guards `argv`
@@ -58,6 +71,12 @@ export function useCreateSessionForm() {
     },
     { immediate: true },
   )
+  watch(backend, () => {
+    if (!terminalProfiles.value.some(profile => profile.id === profileId.value)) {
+      profileId.value = terminalProfiles.value.find(profile => profile.recommended)?.id
+        ?? terminalProfiles.value[0]?.id ?? null
+    }
+  }, { immediate: true })
 
   function markArgvDirty() { argvDirty.value = true }
   function setExplicitAgent(name: string | null) {
@@ -65,6 +84,7 @@ export function useCreateSessionForm() {
     // Any explicit agent change resets the argv-dirty flag so the new
     // agent's default_argv takes effect — user chose a fresh path.
     argvDirty.value = false
+    profileId.value = null
     // Drop the launcher too. Launchers declare which agents they wrap, and a
     // stale one would 400 at submit; clearing is quieter than explaining.
     launcher.value = null
@@ -81,7 +101,9 @@ export function useCreateSessionForm() {
       argv: parts,
       session_project_id: sessionProjectId.value || undefined,
       agent: explicitAgent.value || undefined,
+      profile_id: profileId.value || undefined,
       launcher: launcher.value || undefined,
+      allow_background: (allowBackground.value && effectiveAgent.value === 'claude') || undefined,
       initial_prompt: prompt.value || undefined,
     }
   }
@@ -102,6 +124,8 @@ export function useCreateSessionForm() {
     title.value = ''
     prompt.value = ''
     argvDirty.value = false
+    // Opting in is per session, never carried into "create another".
+    allowBackground.value = false
     // cwd / project / agent kept — sensible for "create another".
   }
 
@@ -110,9 +134,9 @@ export function useCreateSessionForm() {
   return {
     // fields
     cwd, title, prompt, sessionProjectId,
-    explicitAgent, argv, argvDirty, launcher,
+    explicitAgent, argv, argvDirty, profileId, launcher, allowBackground,
     // derived
-    effectiveAgent, backend, canSubmit, submitting,
+    effectiveAgent, backend, terminalProfiles, selectedProfile, canSubmit, submitting,
     // ops
     setExplicitAgent, markArgvDirty, submit, reset,
   }

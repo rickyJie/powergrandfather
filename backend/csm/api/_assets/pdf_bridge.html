@@ -1,0 +1,79 @@
+<!doctype html>
+<!-- Served for a PDF reached by clicking a link inside a previewed HTML page.
+     See `_pdf_bridge_page` in api/files.py for why the click cannot simply be
+     answered with the PDF bytes.
+
+     NB: this file is `str.format`ed. Keep prose free of literal braces. -->
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{name}</title>
+<style>
+  html, body {{
+    height: 100%;
+    margin: 0;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    background: Canvas;
+    color: CanvasText;
+  }}
+  .wrap {{
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 24px;
+    box-sizing: border-box;
+    text-align: center;
+  }}
+  .name {{ font-weight: 600; word-break: break-all; }}
+  .hint {{ opacity: 0.65; font-size: 13px; }}
+  .path {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    opacity: 0.8;
+    word-break: break-all;
+  }}
+  .path[hidden] {{ display: none; }}
+</style>
+</head><body>
+<div class="wrap">
+  <div class="name">{name}</div>
+  <div class="hint" id="hint">Opening…</div>
+  <!-- Deliberately not a link. This frame is sandboxed with neither
+       allow-top-navigation nor allow-popups, and navigating ITSELF to the
+       viewer just lands pdf.js back in the opaque origin it cannot work in.
+       There is no in-frame escape; the path is what the user can act on. -->
+  <div class="path" id="fallback-path" hidden></div>
+</div>
+<script>
+  (function () {{
+    var path = {path_json};
+    // No parent: this URL was opened directly, so there is nothing to hand it
+    // to. Go straight to the viewer.
+    if (window.parent === window) {{
+      window.location.replace("{preview_href}");
+      return;
+    }}
+    // Origin is "*" because this document has an OPAQUE origin (the frame is
+    // sandboxed without allow-same-origin) and cannot name the parent's. The
+    // parent does the verifying instead — it checks the message came from its
+    // own frame, and that the path is a PDF.
+    window.parent.postMessage({{ csm: "open-pdf", path: path }}, "*");
+    // The shell answers by replacing this frame, so this timer normally never
+    // fires. If it does, say so and show the path instead of leaving a frame
+    // that says "Opening…" forever.
+    setTimeout(function () {{
+      var hint = document.getElementById("hint");
+      if (hint) hint.textContent = "This preview could not open it for you.";
+      var fb = document.getElementById("fallback-path");
+      if (fb) {{
+        fb.textContent = path;
+        fb.hidden = false;
+      }}
+    }}, 1500);
+  }})();
+</script>
+</body></html>

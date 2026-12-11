@@ -19,6 +19,7 @@ class EventType(StrEnum):
     SESSION_CRASHED = "session.crashed"
     SESSION_IDLE = "session.idle"
     MESSAGE_USER_SENT = "message.user_sent"
+    SESSION_TURN_STARTED = "session.turn_started"
     MESSAGE_ASSISTANT_DONE = "message.assistant_done"
     TOOL_INVOKED = "tool.invoked"
     TOOL_COMPLETED = "tool.completed"

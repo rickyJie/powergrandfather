@@ -1,12 +1,27 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach } from "vitest";
 import { mount } from "@vue/test-utils";
 import Vant from "vant";
 
 import MessageStream from "../../../../frontend/src/components/message-stream/MessageStream.vue";
 import type { TranscriptEvent } from "../../../../frontend/src/api/ws-events";
 import { RAIL_PAGE, RAIL_WINDOW } from "../../../../frontend/src/lib/rail";
+import { forgetAllScroll } from "../../../../frontend/src/lib/scrollMemory";
 
 describe("MessageStream", () => {
+  it("keeps running after a tool returns and stops only with session state", async () => {
+    const events: TranscriptEvent[] = [
+      { type: "tool_use_start", ts: "t1", tool: "Bash", tool_id: "t", input: {} },
+      { type: "tool_use_result", ts: "t2", tool_id: "t", ok: null, preview: "returned" },
+    ];
+    const wrapper = mount(MessageStream, { props: { events, status: "running" }, global: { plugins: [Vant] } });
+    expect(wrapper.text()).toContain("Thinking");
+    expect(wrapper.find(".t-status").text()).toBe("—");
+    await wrapper.setProps({ status: "waiting_input" });
+    expect(wrapper.text()).not.toContain("Thinking");
+    await wrapper.setProps({ status: "idle" });
+    expect(wrapper.text()).not.toContain("Thinking");
+    wrapper.unmount();
+  });
   it("renders user and assistant bubbles", () => {
     const events: TranscriptEvent[] = [
       { type: "user_message", ts: "2026-08-14T00:00:00Z", text: "hi" },
@@ -436,5 +451,344 @@ describe("MessageStream system notes", () => {
     // and is pinned in tests/unit/test_message_router.py.
     const r = row([note('Agent "X" finished [failed]', "warning")]);
     expect(r.classes()).toContain("is-warning");
+  });
+});
+
+describe("MessageStream remembered position", () => {
+  beforeEach(() => forgetAllScroll());
+
+  const ROW_H = 100;
+  const VIEW_H = 100;
+
+  const msg = (n: number) => ({
+    type: "assistant_text" as const,
+    ts: `2026-09-15T00:00:0${n}Z`,
+    text: `message ${n}`,
+  });
+
+  /** jsdom has no layout, so give it one.
+   *
+   *  Row `i` sits at `i * ROW_H` in content space; its viewport rect follows
+   *  the scroller's live `scrollTop`, which is what makes a single alignment
+   *  pass land exactly where the component computed it should.
+   */
+  function fakeLayout(wrapper: ReturnType<typeof mount>) {
+    const scroller = wrapper.find(".stream").element as HTMLElement;
+    Object.defineProperty(scroller, "clientHeight", {
+      value: VIEW_H, configurable: true,
+    });
+    Object.defineProperty(scroller, "scrollHeight", {
+      value: 10_000, configurable: true,
+    });
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, bottom: VIEW_H, left: 0, right: 0, height: VIEW_H, width: 0 }) as DOMRect;
+    const rows = wrapper.findAll("[data-mts]");
+    rows.forEach((row, i) => {
+      const el = row.element as HTMLElement;
+      el.getBoundingClientRect = () => {
+        const top = i * ROW_H - scroller.scrollTop;
+        return { top, bottom: top + ROW_H, left: 0, right: 0, height: ROW_H, width: 0 } as DOMRect;
+      };
+    });
+    return scroller;
+  }
+
+  const mountStream = (sessionKey: string, events: unknown[]) =>
+    mount(MessageStream, {
+      props: { events: events as never, sessionKey },
+      global: { plugins: [Vant] },
+    });
+
+  const settle = async (wrapper: ReturnType<typeof mount>) => {
+    await wrapper.vm.$nextTick();
+    await wrapper.vm.$nextTick();
+  };
+
+  it("puts you back where you were reading, not at the newest message", async () => {
+    // The complaint: every session switch landed at the bottom, so coming back
+    // to a session you were reading halfway up meant finding your place again.
+    const a = [msg(1), msg(2), msg(3), msg(4)];
+    const wrapper = mountStream("sid-a", a);
+    const scroller = fakeLayout(wrapper);
+
+    // Mid-message-2: its top is 90px above the fold, which is the part a
+    // whole-message anchor would throw away.
+    scroller.scrollTop = 190;
+
+    await wrapper.setProps({ sessionKey: "sid-b", events: [msg(9)] as never });
+    await settle(wrapper);
+    await wrapper.setProps({ sessionKey: "sid-a", events: a as never });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+
+    expect(scroller.scrollTop).toBe(190);
+  });
+
+  it("stays pinned for a session you left at the bottom", async () => {
+    const a = [msg(1), msg(2)];
+    const wrapper = mountStream("sid-a", a);
+    const scroller = fakeLayout(wrapper);
+    scroller.scrollTop = 0; // clientHeight 100 vs scrollHeight 10000 → not bottom
+
+    // nearBottom() is what decides "was at the bottom", so make it true.
+    Object.defineProperty(scroller, "scrollHeight", { value: 100, configurable: true });
+
+    await wrapper.setProps({ sessionKey: "sid-b", events: [msg(9)] as never });
+    await settle(wrapper);
+    await wrapper.setProps({ sessionKey: "sid-a", events: a as never });
+    await settle(wrapper);
+
+    // Pinned means following new messages, which is exactly what the jump
+    // button's absence asserts.
+    expect(wrapper.find(".jump-btn").exists()).toBe(false);
+  });
+
+  it("opens a session it has never seen at the newest message", async () => {
+    const wrapper = mountStream("sid-a", [msg(1), msg(2)]);
+    const scroller = fakeLayout(wrapper);
+    scroller.scrollTop = 190;
+
+    await wrapper.setProps({ sessionKey: "sid-new", events: [msg(7), msg(8)] as never });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+
+    // No anchor → the bottom, via the scrollHeight fallback (jsdom has no
+    // scrollTo).
+    expect(scroller.scrollTop).toBe(10_000);
+  });
+
+  it("survives a replay that hands back equal-but-different events", async () => {
+    // A reconnect replaces the transcript wholesale, so anything keyed on
+    // object identity is lost exactly when the tunnel blips. Timestamps are
+    // not.
+    const a = [msg(1), msg(2), msg(3), msg(4)];
+    const wrapper = mountStream("sid-a", a);
+    const scroller = fakeLayout(wrapper);
+    scroller.scrollTop = 190;
+
+    await wrapper.setProps({ sessionKey: "sid-b", events: [msg(9)] as never });
+    await settle(wrapper);
+    await wrapper.setProps({
+      sessionKey: "sid-a",
+      events: a.map((e) => ({ ...e })) as never,   // same content, new objects
+    });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+
+    expect(scroller.scrollTop).toBe(190);
+  });
+});
+
+describe("MessageStream remembered position, as it actually arrives", () => {
+  beforeEach(() => forgetAllScroll());
+
+  const ROW_H = 100;
+  const VIEW_H = 100;
+
+  const msg = (n: number) => ({
+    type: "assistant_text" as const,
+    ts: `2026-09-15T00:00:${String(n).padStart(2, "0")}Z`,
+    text: `message ${n}`,
+  });
+
+  function fakeLayout(wrapper: ReturnType<typeof mount>) {
+    const scroller = wrapper.find(".stream").element as HTMLElement;
+    Object.defineProperty(scroller, "clientHeight", { value: VIEW_H, configurable: true });
+    Object.defineProperty(scroller, "scrollHeight", { value: 10_000, configurable: true });
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, bottom: VIEW_H, left: 0, right: 0, height: VIEW_H, width: 0 }) as DOMRect;
+    wrapper.findAll("[data-mts]").forEach((row, i) => {
+      const el = row.element as HTMLElement;
+      el.getBoundingClientRect = () => {
+        const top = i * ROW_H - scroller.scrollTop;
+        return { top, bottom: top + ROW_H, left: 0, right: 0, height: ROW_H, width: 0 } as DOMRect;
+      };
+    });
+    return scroller;
+  }
+
+  const settle = async (wrapper: ReturnType<typeof mount>) => {
+    await wrapper.vm.$nextTick();
+    await wrapper.vm.$nextTick();
+    await wrapper.vm.$nextTick();
+  };
+
+  it("restores a session LONGER than the one you left", async () => {
+    // The prepend anchor asks "did the first row change while the count grew",
+    // which is indistinguishable from opening a longer session — and it
+    // returns early, before the restore ran. So this worked only when the
+    // session you came back to was the shorter of the two.
+    const long = [msg(1), msg(2), msg(3), msg(4), msg(5)];
+    const short = [msg(8)];
+
+    const wrapper = mount(MessageStream, {
+      props: { events: long as never, sessionKey: "sid-long" },
+      global: { plugins: [Vant] },
+    });
+    const scroller = fakeLayout(wrapper);
+    scroller.scrollTop = 190;
+
+    await wrapper.setProps({ sessionKey: "sid-short", events: short as never });
+    await settle(wrapper);
+    await wrapper.setProps({ sessionKey: "sid-long", events: long as never });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+
+    expect(scroller.scrollTop).toBe(190);
+  });
+
+  it("restores when the transcript arrives after the switch, not with it", async () => {
+    // A switch tears the socket down and reconnects; the history frame comes
+    // back over the tunnel a beat — sometimes seconds — later. The first
+    // version timed the restore window from the switch, so on any session
+    // that was not already resident it had expired before there was a single
+    // row to anchor to.
+    const a = [msg(1), msg(2), msg(3), msg(4)];
+    const wrapper = mount(MessageStream, {
+      props: { events: a as never, sessionKey: "sid-a" },
+      global: { plugins: [Vant] },
+    });
+    const scroller = fakeLayout(wrapper);
+    scroller.scrollTop = 190;
+
+    await wrapper.setProps({ sessionKey: "sid-b", events: [msg(9)] as never });
+    await settle(wrapper);
+
+    // Back to A with nothing yet — this is what the screen shows while the
+    // socket reconnects.
+    await wrapper.setProps({ sessionKey: "sid-a", events: [] as never });
+    await settle(wrapper);
+    expect(scroller.scrollTop).toBe(10_000); // pinned to the bottom meanwhile
+
+    // …and now the history frame lands, well past any window measured from
+    // the switch.
+    await new Promise((r) => setTimeout(r, 60));
+    await wrapper.setProps({ events: a as never });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+
+    expect(scroller.scrollTop).toBe(190);
+  });
+
+  it("gives up correcting once you have landed and stopped", async () => {
+    // The window still exists — it just starts when the anchor is first
+    // applied. Without an end, a message arriving ten minutes later would
+    // drag the view back to a place the reader had long since left.
+    const a = [msg(1), msg(2), msg(3), msg(4)];
+    const wrapper = mount(MessageStream, {
+      props: { events: a as never, sessionKey: "sid-a" },
+      global: { plugins: [Vant] },
+    });
+    const scroller = fakeLayout(wrapper);
+    scroller.scrollTop = 190;
+
+    await wrapper.setProps({ sessionKey: "sid-b", events: [msg(9)] as never });
+    await settle(wrapper);
+    await wrapper.setProps({ sessionKey: "sid-a", events: a as never });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+    expect(scroller.scrollTop).toBe(190);
+
+    // The reader moves on; a later event must not re-anchor them.
+    scroller.scrollTop = 400;
+    await wrapper.find(".stream").trigger("touchmove");
+    await wrapper.setProps({ events: [...a, msg(5)] as never });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+
+    expect(scroller.scrollTop).toBe(400);
+  });
+});
+
+describe("MessageStream restore, when the anchor is older than the tail", () => {
+  beforeEach(() => forgetAllScroll());
+
+  const ROW_H = 100;
+  const VIEW_H = 100;
+  const msg = (n: number) => ({
+    type: "assistant_text" as const,
+    ts: `2026-09-15T00:00:${String(n).padStart(2, "0")}Z`,
+    text: `message ${n}`,
+  });
+
+  function fakeLayout(wrapper: ReturnType<typeof mount>) {
+    const scroller = wrapper.find(".stream-wrap > .stream").element as HTMLElement;
+    Object.defineProperty(scroller, "clientHeight", { value: VIEW_H, configurable: true });
+    Object.defineProperty(scroller, "scrollHeight", { value: 10_000, configurable: true });
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, bottom: VIEW_H, left: 0, right: 0, height: VIEW_H, width: 0 }) as DOMRect;
+    wrapper.findAll("[data-mts]").forEach((row, i) => {
+      const el = row.element as HTMLElement;
+      el.getBoundingClientRect = () => {
+        const top = i * ROW_H - scroller.scrollTop;
+        return { top, bottom: top + ROW_H, left: 0, right: 0, height: ROW_H, width: 0 } as DOMRect;
+      };
+    });
+    return scroller;
+  }
+
+  const settle = async (wrapper: ReturnType<typeof mount>) => {
+    for (let i = 0; i < 3; i++) await wrapper.vm.$nextTick();
+  };
+
+  it("asks for the page it needs instead of giving up at the bottom", async () => {
+    // The real failure, measured against a live transcript: park at scrollTop
+    // 1086 inside a paged-back view, switch away, come back — 316 rows became
+    // 210 and the view landed at 9393. The position was remembered perfectly;
+    // the message to put it against was no longer in what the reconnect ships.
+    const older = [msg(1), msg(2), msg(3)];
+    const tail = [msg(4), msg(5), msg(6)];
+
+    const wrapper = mount(MessageStream, {
+      props: {
+        events: [...older, ...tail] as never,
+        sessionKey: "sid-a",
+        canLoadOlder: true,
+        offset: 3,
+      },
+      global: { plugins: [Vant] },
+    });
+    const scroller = fakeLayout(wrapper);
+    scroller.scrollTop = 90; // reading msg(1), in the older page
+
+    await wrapper.setProps({ sessionKey: "sid-b", events: [msg(9)] as never });
+    await settle(wrapper);
+
+    // Back, with only the tail — what a fresh history frame contains.
+    await wrapper.setProps({ sessionKey: "sid-a", events: tail as never });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+    expect(wrapper.emitted("loadOlder")?.length).toBeGreaterThan(0);
+
+    // The page arrives and the reader lands on the message they were on.
+    await wrapper.setProps({ events: [...older, ...tail] as never, offset: 0 });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+
+    expect(scroller.scrollTop).toBe(90);
+  });
+
+  it("stops asking once the server says there is nothing older", async () => {
+    // An anchor can be gone for good — a compaction, a purge. Walking the
+    // whole transcript to look for it is a round trip per page over a tunnel.
+    const wrapper = mount(MessageStream, {
+      props: {
+        events: [msg(4), msg(5)] as never,
+        sessionKey: "sid-a",
+        canLoadOlder: false,
+      },
+      global: { plugins: [Vant] },
+    });
+    const scroller = fakeLayout(wrapper);
+    scroller.scrollTop = 90;
+
+    await wrapper.setProps({ sessionKey: "sid-b", events: [msg(9)] as never });
+    await settle(wrapper);
+    await wrapper.setProps({ sessionKey: "sid-a", events: [msg(7), msg(8)] as never });
+    fakeLayout(wrapper);
+    await settle(wrapper);
+
+    expect(wrapper.emitted("loadOlder")).toBeUndefined();
+    expect(scroller.scrollTop).toBe(10_000);
   });
 });

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { ref, computed, watch } from "vue";
 import { showToast } from "vant";
 import { sessionsApi } from "@/api/sessions";
+import { listBackends, type SessionBackend } from "@/api/backends";
 import { useSessionsStore } from "@/stores/sessions";
 
 const sessionsStore = useSessionsStore();
@@ -31,31 +32,66 @@ const emit = defineEmits<Emits>();
 // Only agents registered in the backend registry are accepted — `bash` is
 // not one of them (it 400s). Codex is gated by CSM_ENABLE_CODEX server-side;
 // if disabled, create returns a clear detail message we surface below.
-const adapter = ref<"claude" | "codex">("claude");
+const adapter = ref("claude");
+const backends = ref<SessionBackend[]>([]);
+const profileId = ref<string | null>(null);
 const cwd = ref("");
 const initialPrompt = ref("");
 const submitting = ref(false);
 
-const adapterOptions = [
-  { text: "Claude", value: "claude" },
-  { text: "Codex", value: "codex" },
-];
+const adapterOptions = computed(() => backends.value.length
+  ? backends.value.filter((backend) => backend.enabled && backend.status.usable && (
+    backend.status.capabilities.includes("transcript") ||
+    backend.runtime_profiles?.some((profile) => profile.control === "acp" &&
+      profile.features.includes("structured_messages"))
+  )).map((backend) => ({ text: backend.display_name, value: backend.name }))
+  : [
+    { text: "Claude", value: "claude" },
+    { text: "Codex", value: "codex" },
+  ]);
+const profiles = computed(() => (backends.value.find((item) => item.name === adapter.value)
+  ?.runtime_profiles ?? []).filter((profile) => profile.control === "acp"));
+const selectedProfile = computed(() => profiles.value.find((profile) => profile.id === profileId.value));
+const isAcp = computed(() => selectedProfile.value?.control === "acp");
+
+watch(() => props.show, async (show) => {
+  if (!show) return;
+  try {
+    backends.value = await listBackends();
+    if (!adapterOptions.value.some((option) => option.value === adapter.value)) {
+      adapter.value = adapterOptions.value[0]?.value ?? "claude";
+    }
+  } catch {
+    // Keep the legacy choices if metadata is temporarily unavailable.
+  }
+}, { immediate: true });
+watch([adapter, profiles], () => {
+  if (!profiles.value.some((profile) => profile.id === profileId.value)) {
+    profileId.value = profiles.value.find((profile) => profile.recommended)?.id
+      ?? profiles.value[0]?.id ?? null;
+  }
+}, { immediate: true });
 
 const canSubmit = computed(() => cwd.value.trim().length > 0 && !submitting.value);
 
 async function submit() {
   if (!canSubmit.value) return;
+  const known = new Set(sessionsStore.items.map((item) => item.id));
+  const requestedCwd = cwd.value.trim();
+  const requestedAgent = adapter.value;
   submitting.value = true;
   try {
     const body: Parameters<typeof sessionsApi.create>[0] = {
       cwd: cwd.value.trim(),
       agent: adapter.value,
+      profile_id: profileId.value ?? undefined,
+      start_async: isAcp.value || undefined,
     };
     if (initialPrompt.value.trim()) {
       body.initial_prompt = initialPrompt.value.trim();
     }
     const row = await sessionsApi.create(body);
-    showToast({ message: "Session created", type: "success" });
+    showToast({ message: row.status === "starting" ? "Session starting" : "Session created", type: "success" });
     emit("created", row.id);
     emit("update:show", false);
     // Reset for next open
@@ -63,6 +99,26 @@ async function submit() {
     initialPrompt.value = "";
   } catch (e: unknown) {
     const err = e as { response?: { status?: number; data?: { detail?: string } } };
+    if (isAcp.value && !err?.response) {
+      try {
+        const result = await sessionsApi.list({
+          status: "starting,running,idle,waiting_auth", limit: 200,
+        });
+        const matches = result.items.filter((item) => !known.has(item.id) &&
+          item.cwd === requestedCwd && item.agent === requestedAgent &&
+          item.runtime?.control === "acp");
+        if (matches.length === 1) {
+          sessionsStore.upsertOne(matches[0]);
+          emit("created", matches[0].id);
+          emit("update:show", false);
+          showToast({ message: "Session found after connection interruption", type: "success" });
+          return;
+        }
+      } catch { /* keep the result uncertain */ }
+      emit("update:show", false);
+      showToast({ message: "Create response lost. Check sessions before retrying.", type: "fail" });
+      return;
+    }
     const msg =
       err?.response?.data?.detail ?? `Create failed (${err?.response?.status ?? "?"})`;
     showToast({ message: msg, type: "fail" });
@@ -105,6 +161,15 @@ async function submit() {
                 :name="o.value"
               >
                 {{ o.text }}
+              </van-radio>
+            </van-radio-group>
+          </template>
+        </van-field>
+        <van-field v-if="profiles.length > 1" label="Session mode">
+          <template #input>
+            <van-radio-group v-model="profileId" direction="horizontal">
+              <van-radio v-for="profile in profiles" :key="profile.id" :name="profile.id">
+                {{ profile.label }}
               </van-radio>
             </van-radio-group>
           </template>

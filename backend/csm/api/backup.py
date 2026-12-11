@@ -62,18 +62,13 @@ def _resolved_db_path() -> Path:
 def _sqlite_online_backup(src: Path, dst: Path) -> None:
     """Copy a SQLite DB using the online backup API.
 
-    Safe to call while other connections (in this process or elsewhere)
-    are actively writing — SQLite's backup API handles the concurrency.
-    We must open a plain sqlite3 connection because the online backup
-    API is a C-level routine on the connection object.
+    Thin re-export of the shared primitive in `csm.core.db_guard` (the
+    periodic backup worker and the start-script self-heal use the same
+    function; keeping one copy means one concurrency contract).
     """
-    src_conn = sqlite3.connect(str(src))
-    dst_conn = sqlite3.connect(str(dst))
-    try:
-        src_conn.backup(dst_conn)
-    finally:
-        src_conn.close()
-        dst_conn.close()
+    from csm.core.db_guard import sqlite_online_backup
+
+    sqlite_online_backup(src, dst)
 
 
 def _current_alembic_head(db_path: Path) -> str | None:

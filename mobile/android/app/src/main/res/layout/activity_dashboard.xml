@@ -1,8 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Single-screen dashboard: title → status → primary action → shortcuts →
-     SSH key card → server config card → footer help.
-     Modeled on powergrandfather-responsive/android-connector/…/activity_main.xml.
--->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
@@ -19,20 +15,32 @@
         android:paddingTop="24dp"
         android:paddingBottom="32dp">
 
-        <!-- Header -->
-        <TextView
-            style="@style/PGF.Title"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="@string/title_product" />
+            android:gravity="center_vertical">
 
-        <TextView
-            android:id="@+id/subtitle"
-            style="@style/PGF.Subtitle"
-            android:layout_width="wrap_content"
+            <TextView
+                android:id="@+id/page_title"
+                style="@style/PGF.Title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/title_product" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_settings"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:text="@string/action_settings" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/home_panel"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="@string/subtitle_product" />
+            android:orientation="vertical">
 
         <!-- Status pill -->
         <TextView
@@ -54,8 +62,7 @@
             android:layout_marginTop="4dp"
             android:paddingHorizontal="4dp"
             android:visibility="gone"
-            tools:text="user@host:22 → :8000  ·  运行 5m 22s"
-            tools:visibility="visible" />
+            tools:text="连接失败，请检查连接设置" />
 
         <!-- Primary connect + open -->
         <com.google.android.material.button.MaterialButton
@@ -67,34 +74,30 @@
             android:textSize="16sp"
             app:cornerRadius="12dp" />
 
-        <!-- Secondary row -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_disconnect"
+            style="@style/Widget.MaterialComponents.Button.TextButton"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="6dp"
+            android:text="@string/action_disconnect"
+            android:visibility="gone" />
+        </LinearLayout>
+
         <LinearLayout
+            android:id="@+id/settings_panel"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:orientation="horizontal">
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_open_web"
-                style="@style/PGF.Button.Outlined"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_weight="1"
-                android:enabled="false"
-                android:text="@string/action_open_web" />
-
-            <Space
-                android:layout_width="8dp"
-                android:layout_height="1dp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_disconnect"
-                style="@style/PGF.Button.Outlined"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_weight="1"
-                android:text="@string/action_disconnect" />
-        </LinearLayout>
+            android:orientation="vertical"
+            android:visibility="gone">
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/switch_oss"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="48dp"
+            android:paddingHorizontal="4dp"
+            android:text="@string/action_enable_oss" />
 
         <!-- SSH key card -->
         <com.google.android.material.card.MaterialCardView
@@ -342,5 +345,6 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="18dp"
             android:text="@string/first_use_help" />
+        </LinearLayout>
     </LinearLayout>
 </ScrollView>

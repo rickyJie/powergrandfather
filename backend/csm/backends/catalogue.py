@@ -12,11 +12,12 @@ instantiate. Two kinds live in there and they are genuinely different things:
              agent's whole artifact story. It is an `argv -> argv` decorator
              applied after the real adapter has built its managed argv.
 
-Detection is `which(bin)` against this list rather than a scan of PATH.
-Scanning PATH finds thousands of binaries and tells you nothing about how to
-launch one, what to label it, or what it cannot do — that metadata only comes
-from a list. `discover_unlisted()` covers the other direction (something is
-installed that the list has never heard of) and is deliberately narrow.
+Detection resolves each known binary on PATH and in common user installation
+directories. Scanning arbitrary executables tells you nothing about how to
+launch one, what to label it, or what it cannot do — that metadata still comes
+from the catalogue. `discover_unlisted()` covers the other direction
+(something is installed that the list has never heard of) and is deliberately
+narrow.
 """
 from __future__ import annotations
 
@@ -30,9 +31,28 @@ from typing import Any
 
 import yaml
 
+from csm.runtime import ControlKind, EventKind, RuntimeProfile, SessionFeature
+
 log = logging.getLogger(__name__)
 
 CATALOGUE_PATH = Path(__file__).resolve().parent.parent / "data" / "agent_clis.yaml"
+
+# User-scoped installers frequently do not edit the environment inherited by
+# a long-running backend.  These are deliberately narrower than a recursive
+# home-directory scan: known global user bins plus the conventional
+# ``~/.<cli>/bin`` / ``~/.local/share/<cli>/bin`` locations derived from the
+# catalogue id and binary names.
+_COMMON_USER_BIN_DIRS = (
+    "~/.local/bin",
+    "~/bin",
+    "~/.cargo/bin",
+    "~/.bun/bin",
+    "~/.local/share/pnpm",
+    "~/.npm-global/bin",
+)
+_COMMON_USER_BIN_GLOBS = (
+    "~/.nvm/versions/node/*/bin",
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +71,7 @@ class CliSpec:
     caveat: str | None = None
     confidence: str = "medium"
     wraps: frozenset[str] = frozenset()
+    profiles: tuple[RuntimeProfile, ...] = ()
 
     @property
     def is_launcher(self) -> bool:
@@ -78,6 +99,51 @@ def _as_tuple(value: Any) -> tuple[str, ...]:
     return tuple(str(v) for v in value)
 
 
+def _parse_profiles(cli_id: str, value: Any) -> tuple[RuntimeProfile, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        log.warning("ignoring non-list runtime profiles for %s", cli_id)
+        return ()
+
+    profiles: list[RuntimeProfile] = []
+    seen: set[str] = set()
+    has_recommended = False
+    for row in value:
+        try:
+            if not isinstance(row, dict):
+                raise ValueError("profile must be a mapping")
+            profile = RuntimeProfile(
+                schema_version=int(row.get("schema_version", 1)),
+                id=str(row["id"]).strip(),
+                label=str(row.get("label") or row["id"]).strip(),
+                control=ControlKind(str(row["control"])),
+                events=EventKind(str(row["events"])),
+                command=_as_tuple(row.get("command")),
+                features=frozenset(
+                    SessionFeature(str(feature))
+                    for feature in (row.get("features") or [])
+                ),
+                recommended=bool(row.get("recommended", False)),
+            )
+            if profile.id in seen:
+                raise ValueError(f"duplicate profile id: {profile.id}")
+            if profile.recommended and has_recommended:
+                raise ValueError("only one profile may be recommended")
+        except (KeyError, TypeError, ValueError):
+            log.warning(
+                "skipping malformed runtime profile for %s: %r",
+                cli_id,
+                row,
+                exc_info=True,
+            )
+            continue
+        seen.add(profile.id)
+        has_recommended = has_recommended or profile.recommended
+        profiles.append(profile)
+    return tuple(profiles)
+
+
 def _parse_row(row: dict[str, Any]) -> CliSpec | None:
     try:
         cid = str(row["id"]).strip()
@@ -98,6 +164,7 @@ def _parse_row(row: dict[str, Any]) -> CliSpec | None:
             caveat=row.get("caveat"),
             confidence=str(row.get("confidence") or "medium"),
             wraps=frozenset(_as_tuple(row.get("wraps"))),
+            profiles=_parse_profiles(cid, row.get("profiles")),
         )
     except Exception:
         # One malformed row must not take the whole catalogue down — the file
@@ -142,16 +209,63 @@ def resolve_binary(spec: CliSpec) -> str | None:
     """Absolute path of the first candidate binary that exists, else None.
 
     Resolved to an ABSOLUTE path on purpose. uvicorn's PATH depends on which
-    shell started it, so a name that resolves during detection can fail at
-    spawn time under nohup/systemd; pinning the path found at detection turns
-    that class of failure into "not installed" instead of a PTY that dies
-    immediately with no explanation.
+    shell started it, so this also checks conventional user install locations
+    such as ``~/.<cli>/bin``. Pinning the path found at detection prevents a
+    later spawn from depending on a different process environment.
     """
     for candidate in spec.bins:
         found = shutil.which(candidate)
         if found:
-            return found
+            return os.path.abspath(found)
+        # A candidate containing a path is already fully specified; joining
+        # it onto user bin directories would manufacture invalid locations.
+        if Path(candidate).name != candidate:
+            continue
+        for directory in _binary_search_dirs(spec):
+            path = directory / candidate
+            try:
+                if path.is_file() and os.access(path, os.X_OK):
+                    return os.path.abspath(path)
+            except OSError:
+                continue
     return None
+
+
+def _expand_dirs(
+    directories: tuple[str, ...],
+    globs: tuple[str, ...] = (),
+) -> list[Path]:
+    from glob import glob
+
+    raw_paths = [os.path.expanduser(raw) for raw in directories]
+    for pattern in globs:
+        raw_paths.extend(glob(os.path.expanduser(pattern)))
+    out: list[Path] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        path = Path(raw)
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+    return out
+
+
+def _binary_search_dirs(spec: CliSpec) -> list[Path]:
+    scoped_names = {spec.id}
+    scoped_names.update(
+        candidate for candidate in spec.bins
+        if Path(candidate).name == candidate
+    )
+    scoped = tuple(
+        path
+        for name in sorted(scoped_names)
+        for path in (f"~/.{name}/bin", f"~/.local/share/{name}/bin")
+    )
+    return _expand_dirs(
+        _COMMON_USER_BIN_DIRS + scoped,
+        _COMMON_USER_BIN_GLOBS,
+    )
 
 
 def _evidence_for(spec: CliSpec) -> tuple[str, ...]:
@@ -204,13 +318,11 @@ def build_spawn_argv(spec: CliSpec, binary: str, *, agent_argv: list[str] | None
 # the user to confirm, never auto-enabled: the heuristic has no way to tell an
 # agent CLI from any other binary that happens to live there.
 
-_DISCOVERY_DIRS = (
-    "~/.local/bin",
-    "~/bin",
-)
-_DISCOVERY_GLOBS = (
-    "~/.nvm/versions/node/*/bin",
-    "~/.npm-global/bin",
+_DISCOVERY_DIRS = _COMMON_USER_BIN_DIRS
+_DISCOVERY_GLOBS = _COMMON_USER_BIN_GLOBS + (
+    # Discovery only reports candidates for user confirmation, so it can scan
+    # self-installer directories more broadly than automatic resolution.
+    "~/.*/bin",
 )
 # Things that live in those directories and are definitely not agent CLIs.
 _DISCOVERY_DENY = frozenset({
@@ -220,12 +332,10 @@ _DISCOVERY_DENY = frozenset({
 
 
 def _discovery_dirs() -> list[Path]:
-    from glob import glob
-
-    out = [Path(os.path.expanduser(raw)) for raw in _DISCOVERY_DIRS]
-    for pattern in _DISCOVERY_GLOBS:
-        out.extend(Path(p) for p in glob(os.path.expanduser(pattern)))
-    return [p for p in out if p.is_dir()]
+    return [
+        path for path in _expand_dirs(_DISCOVERY_DIRS, _DISCOVERY_GLOBS)
+        if path.is_dir()
+    ]
 
 
 def discover_unlisted(known_bins: set[str] | None = None) -> list[str]:

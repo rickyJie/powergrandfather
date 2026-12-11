@@ -137,12 +137,18 @@ const hiddenCount = computed(() =>
   capActive.value ? props.node.children.length - (props.folderPreviewN as number) : 0,
 )
 
-// History leaf Resume gate — matches the backend's resumability check.
+// History leaf Resume gate. The backend answers this itself (`resumable`)
+// because it can see adapter capabilities and the runtime binding; the
+// per-agent branches are only a fallback for an API response that predates
+// that field. Keeping a name list here is what used to make every new
+// adapter need three separate edits.
 function canResume(s: SessionRow): boolean {
   if (s.superseded_by) return false
+  if (typeof s.resumable === 'boolean') return s.resumable
   const agent = s.agent || s.backend || 'claude'
   if (agent === 'claude') return !!s.external_session_id && s.jsonl_present !== false
   if (agent === 'codex') return !!(s.external_session_id || s.rollout_path)
+  if (['opencode', 'cursor-agent', 'pi', 'dsh'].includes(agent)) return !!s.external_session_id
   return false
 }
 // Human-readable reason a session can't be resumed, shown as the tooltip
@@ -154,6 +160,13 @@ function resumeBlockedReason(s: SessionRow): string {
   if (agent === 'claude' && !s.external_session_id) return 'No Claude conversation id was bound.'
   if (agent === 'claude' && s.jsonl_present === false) return 'Claude has pruned this session history.'
   if (agent === 'codex' && !s.external_session_id && !s.rollout_path) return 'No Codex rollout was bound.'
+  if (['opencode', 'cursor-agent', 'pi', 'dsh'].includes(agent)) {
+    const label = agent === 'opencode' ? 'OpenCode'
+      : agent === 'pi' ? 'Pi Agent'
+      : agent === 'dsh' ? 'DeepSeek Harness'
+      : 'Cursor Agent'
+    return `No ${label} native session ID was bound to this historical session.`
+  }
   return `${agent} does not advertise session resume support.`
 }
 

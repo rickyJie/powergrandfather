@@ -28,15 +28,21 @@ def asset(name: str) -> str:
     return files(__package__).joinpath(name).read_text(encoding="utf-8")
 
 
-def script_tag(name: str) -> str:
+def script_tag(name: str, module: bool = False) -> str:
     """`<script>` wrapping a `.js` asset. The asset itself holds no tags, so
     editors and linters see it as the JavaScript it is.
 
     The asset's own trailing newline is normalized away first, so the output is
     byte-identical to the inline literal this replaced — a file that ends with
     a newline (every well-formed one does) would otherwise gain a blank line.
+
+    `module=True` emits `type="module"`, which an asset needs if it uses
+    `import` — the PDF viewer pulls pdf.js in that way. Note this also makes
+    the script deferred and its scope its own, so such an asset must not
+    expect to be readable from a later classic script.
     """
-    return f"<script>\n{asset(name).rstrip(chr(10))}\n</script>"
+    attrs = ' type="module"' if module else ""
+    return f"<script{attrs}>\n{asset(name).rstrip(chr(10))}\n</script>"
 
 
 # No `style_tag` counterpart: both CSS assets are spliced into an existing

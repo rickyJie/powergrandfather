@@ -91,6 +91,51 @@ describe("chat store — optimistic echo", () => {
     expect(texts(s)).toEqual(["settled", "settled"]);
   });
 
+  // Native-history agents (opencode) stream `history_patch`es instead of
+  // individual transcript events. The patch splices off everything past its
+  // offset, which is exactly where a just-sent optimistic bubble sits while
+  // OpenCode's own store has not echoed it back yet (~1.5s after the PTY
+  // submit). These pin the mobile-send fix: the bubble must survive interim
+  // patches and reconcile when its echo arrives.
+  describe("history_patch splices (opencode native history)", () => {
+    const patch = (offset: number, events: unknown[], total: number): WSEvent =>
+      ({
+        type: "history_patch",
+        offset,
+        total,
+        events,
+        nodes: [],
+      }) as never;
+
+    it("keeps a pending optimistic bubble across an interim patch", () => {
+      const s = useChatStore();
+      s.ingest(CID, { type: "history", events: [userMsg("earlier") as never] } as WSEvent);
+      s.addOptimisticUser(CID, "hi");
+      // Patch advances past the bubble's slot carrying only UNRELATED events —
+      // OpenCode has not recorded the sent message yet.
+      s.ingest(CID, patch(1, [asstMsg("progress")], 2));
+      expect(texts(s)).toEqual(["earlier", "progress", "hi"]); // bubble survived
+    });
+
+    it("reconciles the bubble when the patch carries its echo", () => {
+      const s = useChatStore();
+      s.ingest(CID, { type: "history", events: [userMsg("earlier") as never] } as WSEvent);
+      s.addOptimisticUser(CID, "hi");
+      s.ingest(CID, patch(1, [userMsg("hi"), asstMsg("ok")], 3));
+      expect(texts(s)).toEqual(["earlier", "hi", "ok"]); // echoed once, no dupe
+      // pending drained by the echo: a later identical send is genuine
+      s.ingest(CID, userMsg("hi", "2026-08-19T00:00:09Z"));
+      expect(texts(s)).toEqual(["earlier", "hi", "ok", "hi"]);
+    });
+
+    it("leaves a plain patch with nothing pending untouched", () => {
+      const s = useChatStore();
+      s.ingest(CID, { type: "history", events: [userMsg("a") as never] } as WSEvent);
+      s.ingest(CID, patch(1, [asstMsg("b")], 2));
+      expect(texts(s)).toEqual(["a", "b"]);
+    });
+  });
+
   it("clear() wipes pending so it can't leak into a reused cid", () => {
     const s = useChatStore();
     s.addOptimisticUser(CID, "gone");

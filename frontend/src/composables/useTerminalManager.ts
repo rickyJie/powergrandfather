@@ -3,9 +3,18 @@ import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { CanvasAddon } from '@xterm/addon-canvas'
 import '@xterm/xterm/css/xterm.css'
-import { attachXtermFileLinks } from './useXtermFileLinks'
+import { attachXtermFileLinks, openTerminalUrl } from './useXtermFileLinks'
 import { TickRecorder, reportWsClose, visState } from '../lib/wsDiag'
 import { isConnectionDead } from '../lib/wsLiveness'
+import { decodeOsc52Copy } from '../lib/terminalOsc52'
+import {
+  captureAnchor,
+  recallTerminalScroll,
+  rememberTerminalScroll,
+  resolveAnchor,
+  type BufferView,
+  type TerminalAnchor,
+} from '../lib/terminalScrollMemory'
 
 /**
  * useTerminalManager — encapsulates xterm.js terminal lifecycle for a single
@@ -50,6 +59,8 @@ export type TerminalDisconnectReason = 'ended' | 'unauthorized'
 export interface TerminalManagerOptions {
   /** Called whenever the user types / pastes into the terminal. */
   onData?: (data: string) => void
+  /** Terminal program asked the browser to copy text via OSC 52. */
+  onOsc52Copy?: (text: string, written: Promise<boolean>) => void
   /** Called when the WebSocket transitions to OPEN. */
   onOpen?: () => void
   /** Called when the WebSocket closes (any reason). */
@@ -82,7 +93,7 @@ export interface TerminalManager {
    * the previous instance is detached first, and any earlier in-flight
    * attach is invalidated via the internal attachToken.
    */
-  attach: (mountEl: HTMLElement, wsUrl: string, sid?: string | null) => Promise<void>
+  attach: (mountEl: HTMLElement, wsUrl: string, sid?: string | null, options?: { redrawAfterReplay?: boolean }) => Promise<void>
   /** Tear down: dispose xterm, close ws, disconnect observers, clear timers. */
   detach: () => void
   /** Force an immediate FitAddon.proposeDimensions → term.resize + WS resize. */
@@ -117,6 +128,8 @@ export interface TerminalManager {
   getMountElement: () => HTMLElement | null
   /** Retry immediately after a failed/disconnected socket. */
   reconnect: () => void
+  /** Control keys bypass bracketed-paste framing. */
+  sendRaw: (data: string | Uint8Array) => boolean
 }
 
 export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalManager {
@@ -136,6 +149,33 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
   let reconnectAttempt = 0
   let activeWsUrl: string | null = null
   let activeSocketToken = 0
+  let activeSid: string | null = null
+  // The first binary frame after a PTY socket opens is the ring-buffer
+  // replay. Parsing it must not re-run OSC 52 clipboard side effects.
+  let replayingSocketToken = 0
+  let redrawAfterReplay = false
+
+  // Remembered reading position (see lib/terminalScrollMemory.ts). The anchor
+  // is captured on detach and re-armed on the next attach, but it cannot be
+  // APPLIED until the replay has landed — there is no buffer to scroll into
+  // before that. `attach_websocket` sends the whole ring buffer as ONE
+  // send_bytes before it starts the live sender loop, so the first binary
+  // frame IS the replay; xterm parses asynchronously, so the signal we act on
+  // is that write's completion callback. The cap timer only covers the case
+  // where no frame ever arrives, so the anchor doesn't sit pending forever.
+  let pendingAnchor: TerminalAnchor | null = null
+  let restoreCapTimer: number | null = null
+  const RESTORE_MAX_WAIT_MS = 5_000
+
+  // Until the restore has been applied the terminal is held invisible, because
+  // the replay renders at the TAIL and moving it afterwards is a visible lurch
+  // — the whole complaint the restore was supposed to remove. Masking is only
+  // armed when there is something to restore, so the ordinary at-the-bottom
+  // switch never pays for it. The timer makes it SELF-LIMITING: whatever goes
+  // wrong downstream, a hidden terminal un-hides on its own, which also lets
+  // the "[connection lost — retrying]" banner through on a failed attach.
+  let maskTimer: number | null = null
+  const MASK_MAX_MS = 1_200
 
   // Application-level heartbeat (A1). The PTY WS has no protocol-level
   // keepalive we can observe: a NAT / reverse-proxy / SSH tunnel that
@@ -251,10 +291,125 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
     if (document.visibilityState === 'visible') forceSync()
   }
 
+  // --- remembered reading position ----------------------------------------
+
+  function bufferView(): BufferView | null {
+    if (!term) return null
+    const buf = term.buffer.active
+    return {
+      baseY: buf.baseY,
+      viewportY: buf.viewportY,
+      rows: term.rows,
+      // xterm's docs warn that an IBufferLine must be used immediately; every
+      // caller reads through this synchronously within one capture/resolve.
+      lineText: (y) => buf.getLine(y)?.translateToString(true) ?? '',
+    }
+  }
+
+  // Every xterm read below is wrapped, for the same reason the rest of
+  // detach() is: this runs FIRST there, and on the reconnect path it runs
+  // inside socket.onopen ahead of forceSync + startPing. A buffer read that
+  // threw mid-dispose would take the whole teardown with it — socket left
+  // open with live handlers, Terminal never disposed, and the attach() that
+  // called detach() dead before it built the new one. Losing a remembered
+  // position is not worth any of that.
+  function currentAnchor(): TerminalAnchor | null {
+    try {
+      const view = bufferView()
+      return view ? captureAnchor(view) : null
+    } catch (_) {
+      return null
+    }
+  }
+
+  function clearRestoreTimers() {
+    if (restoreCapTimer != null) {
+      window.clearTimeout(restoreCapTimer)
+      restoreCapTimer = null
+    }
+  }
+
+  /** Hide / show the terminal. Always self-limiting: a mask that is never
+   *  lifted explicitly lifts itself, so no failure downstream can leave the
+   *  user staring at an invisible terminal. */
+  function setMasked(on: boolean) {
+    if (maskTimer != null) {
+      window.clearTimeout(maskTimer)
+      maskTimer = null
+    }
+    if (!mountEl) return
+    // opacity, not visibility/display: xterm measures cell geometry off this
+    // element and anything that collapses layout would corrupt that.
+    mountEl.style.opacity = on ? '0' : ''
+    if (on) maskTimer = window.setTimeout(() => setMasked(false), MASK_MAX_MS)
+  }
+
+  function cancelRestore() {
+    clearRestoreTimers()
+    pendingAnchor = null
+    setMasked(false)
+  }
+
+  function armRestore(anchor: TerminalAnchor | null) {
+    clearRestoreTimers()
+    // fromBottom 0 means the viewport was following the tail, which is already
+    // where a fresh replay leaves it. Nothing to do, and arming anyway would
+    // keep a pointless timer alive for every session opened at the bottom.
+    pendingAnchor = anchor && anchor.fromBottom > 0 ? anchor : null
+    if (!pendingAnchor) return
+    setMasked(true)
+    restoreCapTimer = window.setTimeout(finishRestore, RESTORE_MAX_WAIT_MS)
+  }
+
+  function finishRestore() {
+    const anchor = pendingAnchor
+    const myToken = attachToken
+    clearRestoreTimers()
+    pendingAnchor = null
+    try {
+      if (!anchor || !term) return
+      const view = bufferView()
+      if (!view) return
+      const line = resolveAnchor(view, anchor)
+      if (line === null) {
+        log(`scroll not restored (fromBottom ${anchor.fromBottom}, baseY ${view.baseY})`)
+        return
+      }
+      term.scrollToLine(line)
+      log(`scroll restored to line ${line} (fromBottom ${anchor.fromBottom})`)
+    } catch (_) {
+      /* transient — the tail is an acceptable fallback */
+    } finally {
+      // Two frames, so xterm's renderer has actually drawn the restored
+      // viewport before it becomes visible. Unmasking in the same task can
+      // expose a frame of the tail, which is the artefact being removed. The
+      // token check stops a switch that lands inside those two frames from
+      // being unmasked by the OUTGOING session's callback.
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (attachToken === myToken) setMasked(false)
+      }))
+    }
+  }
+
+  function rememberCurrentScroll() {
+    if (!activeSid) return
+    const anchor = currentAnchor()
+    if (anchor) rememberTerminalScroll(activeSid, anchor)
+  }
+
   function detach() {
     // Bump first so any in-flight attach bails at its next guard check
     // instead of racing us to create a second terminal.
     attachToken++
+    // Before anything disposes the Terminal: this is the only moment the
+    // outgoing session's reading position still exists anywhere.
+    rememberCurrentScroll()
+    cancelRestore()
+    if (mountEl) {
+      mountEl.removeEventListener('wheel', cancelRestore)
+      mountEl.removeEventListener('mousedown', cancelRestore)
+      mountEl.removeEventListener('keydown', cancelRestore)
+    }
     if (resizeDebounce != null) {
       window.clearTimeout(resizeDebounce)
       resizeDebounce = null
@@ -295,8 +450,11 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
     mountEl = null
     renderer = null
     activeWsUrl = null
+    activeSid = null
     reconnectAttempt = 0
     activeSocketToken = 0
+    replayingSocketToken = 0
+    redrawAfterReplay = false
   }
 
   function scheduleReconnect(myToken: number) {
@@ -368,6 +526,7 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
   function connectSocket(wsUrl: string, myToken: number, isReconnect: boolean) {
     if (attachToken !== myToken || !term) return
     const socketToken = ++activeSocketToken
+    let firstBinaryFrame = true
     opts.onConnectionState?.(isReconnect ? 'reconnecting' : 'connecting', reconnectAttempt)
     const socket = new WebSocket(wsUrl)
     ws = socket
@@ -382,9 +541,18 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
         // (default ~1MiB). Any PTY output produced while we were disconnected
         // beyond that window is gone — tell the user so a truncated scrollback
         // doesn't read as "the terminal rolled back / lost my work" (F2).
+        //
+        // reset() also throws away where the user was reading, which through
+        // the SSH tunnel happens on a blip they never asked for. Carry the
+        // position across it the same way a session switch does.
+        // A still-pending anchor outranks the live buffer: it means the first
+        // connect died before its replay landed, so the buffer we would read
+        // is emptier than the position the user actually left.
+        const carried = pendingAnchor ?? currentAnchor()
         term?.reset()
         term?.write('\x1b[90m[reconnected — restored recent history; '
           + 'output from a long outage may be truncated]\x1b[0m\r\n')
+        armRestore(carried)
       }
       reconnectAttempt = 0
       // Force-resync the PTY on every socket open (not just resize-if-
@@ -414,7 +582,29 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
       // Any inbound frame proves the connection is alive (A1 heartbeat).
       lastInboundTs = performance.now()
       if (ev.data instanceof ArrayBuffer) {
-        term?.write(new Uint8Array(ev.data))
+        const bytes = new Uint8Array(ev.data)
+        // The server sends its entire ring buffer in a single send_bytes and
+        // only then starts the live sender loop, so while an anchor is pending
+        // this frame is the replay. xterm parses off-thread of this callback,
+        // hence the completion argument rather than a timer: the buffer the
+        // anchor is searched against does not exist until it runs.
+        if (firstBinaryFrame) {
+          firstBinaryFrame = false
+          replayingSocketToken = socketToken
+          const restoreAfterReplay = Boolean(pendingAnchor)
+          term?.write(bytes, () => {
+            if (attachToken !== myToken || socketToken !== activeSocketToken || ws !== socket) return
+            if (replayingSocketToken === socketToken) replayingSocketToken = 0
+            if (restoreAfterReplay) finishRestore()
+            // A byte-tail replay may have evicted cells OpenCode only drew
+            // once. Same-size resize messages do not emit SIGWINCH on Linux;
+            // ask the server for a real size change AFTER xterm parses replay.
+            if (redrawAfterReplay && term && socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: 'redraw', cols: term.cols, rows: term.rows }))
+            }
+          })
+        } else if (pendingAnchor) term?.write(bytes, finishRestore)
+        else term?.write(bytes)
       } else if (typeof ev.data === 'string') {
         const trimmed = ev.data.trim()
         if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
@@ -525,7 +715,7 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
     renderer = 'dom'
   }
 
-  async function attach(el: HTMLElement, wsUrl: string, sid?: string | null): Promise<void> {
+  async function attach(el: HTMLElement, wsUrl: string, sid?: string | null, options: { redrawAfterReplay?: boolean } = {}): Promise<void> {
     // Detach previous instance (bumps attachToken invalidating any in-flight).
     detach()
     const myToken = ++attachToken
@@ -579,6 +769,7 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
     }
 
     mountEl = el
+    redrawAfterReplay = options.redrawAfterReplay === true
 
     // Belt-and-suspenders: `check()` trivially returns true when NO faces are
     // registered (MDN spec quirk: "no fonts that would need to be loaded"),
@@ -613,6 +804,14 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
       convertEol: true,
       scrollback,
       allowProposedApi: true,
+      // OSC-8 hyperlinks (codex and friends print result URLs as real
+      // terminal links): without this, xterm's default handler opens the
+      // raw URL — bypassing every gate in lib/ossLink. Route clicks through
+      // the same choke point as the regex matchers so「OSS 查看」covers
+      // them too.
+      linkHandler: {
+        activate: (_ev: MouseEvent, uri: string) => openTerminalUrl(uri),
+      },
       // stdin ENABLED — xterm handles all keystrokes (arrows, Tab, Ctrl-*,
       // function keys, bracketed paste, IME). They flow to PTY via onData.
       disableStdin: false,
@@ -620,6 +819,23 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
     fitAddon = new FitAddon()
     term.loadAddon(fitAddon)
     term.open(el)
+    // Codex TUI uses OSC 52 for its own selection copy. xterm does not write
+    // that sequence to the browser clipboard unless the host registers it.
+    term.parser.registerOscHandler(52, data => {
+      if (replayingSocketToken) return true
+      const text = decodeOsc52Copy(data)
+      if (text === null) return true
+      let written: Promise<boolean>
+      try {
+        written = window.isSecureContext && navigator.clipboard?.writeText
+          ? navigator.clipboard.writeText(text).then(() => true, () => false)
+          : Promise.resolve(false)
+      } catch {
+        written = Promise.resolve(false)
+      }
+      opts.onOsc52Copy?.(text, written)
+      return true
+    })
 
     // Swallow Ctrl/Meta+Z when xterm has focus. PTY-side apps treat \x1a
     // as SIGTSTP / suspend, which lands claude / codex in an unrecoverable
@@ -647,7 +863,20 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
     }
 
     activeWsUrl = wsUrl
+    activeSid = sid ?? null
     reconnectAttempt = 0
+
+    // Arm before the socket opens: on loopback the replay frame can arrive
+    // within a millisecond, and it is only treated as the replay while an
+    // anchor is already pending.
+    armRestore(activeSid ? recallTerminalScroll(activeSid) : null)
+    // A restore that has not fired yet loses to anything the user does first —
+    // scrolling, selecting, typing all mean "I am here now, leave me alone".
+    // Cheap no-ops once nothing is pending. Removed in detach().
+    el.addEventListener('wheel', cancelRestore, { passive: true })
+    el.addEventListener('mousedown', cancelRestore)
+    el.addEventListener('keydown', cancelRestore)
+
     connectSocket(wsUrl, myToken, false)
 
     // Primary input path: whatever xterm captures (keystrokes, paste including
@@ -709,6 +938,16 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
     return mountEl
   }
 
+  function sendRaw(data: string | Uint8Array): boolean {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false
+    if (opts.onData) {
+      opts.onData(typeof data === 'string' ? data : new TextDecoder().decode(data))
+    } else {
+      ws.send(typeof data === 'string' ? new TextEncoder().encode(data) : data)
+    }
+    return true
+  }
+
   return {
     attach,
     detach,
@@ -723,5 +962,6 @@ export function useTerminalManager(opts: TerminalManagerOptions = {}): TerminalM
     getTerminal,
     getMountElement,
     reconnect,
+    sendRaw,
   }
 }

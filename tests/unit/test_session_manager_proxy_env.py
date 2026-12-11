@@ -57,3 +57,15 @@ def test_proxy_env_snapshot_is_a_copy() -> None:
     snap = sm.proxy_env
     snap["HTTP_PROXY"] = "mutated"
     assert sm.proxy_env == {"HTTP_PROXY": "http://x:1"}
+
+
+def test_background_mode_disabled_by_default() -> None:
+    env = _sm({})._build_spawn_env({"PATH": "/usr/bin"})
+    assert env["CLAUDE_CODE_DISABLE_AGENT_VIEW"] == "1"
+
+
+def test_background_opt_in_drops_inherited_disable() -> None:
+    env = _sm({})._build_spawn_env(
+        {"PATH": "/usr/bin", "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1"}, allow_background=True
+    )
+    assert "CLAUDE_CODE_DISABLE_AGENT_VIEW" not in env

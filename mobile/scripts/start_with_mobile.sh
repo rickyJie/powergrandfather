@@ -57,17 +57,39 @@ if command -v lsof >/dev/null 2>&1; then
     fi
 fi
 
+echo "==> checking database health (auto-restore from backup if corrupted)"
+if ! PREFLIGHT_OUT=$(python -c "
+try:
+    from csm.core.db_guard import preflight
+except Exception:
+    print('[mobile] db_guard unavailable here — skipping preflight')
+    raise SystemExit(0)
+raise SystemExit(preflight())
+" 2>&1); then
+    echo "$PREFLIGHT_OUT" >&2
+    echo "!! db_guard preflight failed — see messages above." >&2
+    exit 1
+fi
+[ -n "$PREFLIGHT_OUT" ] && echo "$PREFLIGHT_OUT"
+
+echo "==> checking database migrations"
+if ! alembic upgrade head; then
+    echo "!! Database migration failed — refusing to start with an incompatible schema." >&2
+    exit 1
+fi
+
 echo "==> uvicorn --factory mobile.backend_patch:_factory"
 echo "    ws-ping-interval=30 ws-ping-timeout=10 (SSH-tunnel WS zombie mitigation)"
-echo "    timeout-keep-alive=75 (SSH-tunnel pooled-connection loss; see scripts/start.sh)"
+echo "    timeout-keep-alive=620 (SSH-tunnel pooled-connection loss; see scripts/start.sh)"
 
-# --timeout-keep-alive 75 — the HTTP-side twin of the ws-ping flags above, and
-# the same failure mode: uvicorn's 5s default collided with the 5s worktime
-# poll, and through the tunnel a server-closed connection is not observed by
-# the browser before it writes the next request into it. See the long note in
-# scripts/start.sh for the measurements. Mobile suffers less than desktop only
-# because its axios client retries idempotent GETs twice (376 failures vs the
-# desktop's 3555 over the same 8 days) — the retries hide it, they don't fix it.
+# --timeout-keep-alive 620 — the HTTP-side twin of the ws-ping flags above, and
+# the same failure mode: through the tunnel a server-closed connection is not
+# observed by the browser before it writes the next request into it. The bound
+# that matters is the browser's idle-socket lifetime (~300s), not any poll
+# interval — see the long note in scripts/start.sh for the measurement that
+# moved this from 75 to 620. Mobile suffers less than desktop only because its
+# axios client retries idempotent GETs (470 failures vs the desktop's 5187 over
+# three weeks) — the retries hide it, they don't fix it.
 if [[ "${CSM_MOBILE_FOREGROUND:-}" == "1" ]]; then
     echo "==> foreground mode (Ctrl-C to stop; no PID file written)"
     exec uvicorn \
@@ -76,7 +98,7 @@ if [[ "${CSM_MOBILE_FOREGROUND:-}" == "1" ]]; then
         --port "$PORT" \
         --ws-ping-interval 30 \
         --ws-ping-timeout 10 \
-        --timeout-keep-alive 75
+        --timeout-keep-alive 620
 fi
 
 # Daemonize so stop_mobile.sh can find it via the PID file.
@@ -86,7 +108,7 @@ nohup uvicorn \
     --port "$PORT" \
     --ws-ping-interval 30 \
     --ws-ping-timeout 10 \
-    --timeout-keep-alive 75 \
+    --timeout-keep-alive 620 \
     >"$MOBILE_LOG" 2>&1 &
 mobile_pid=$!
 echo "$mobile_pid" >"$MOBILE_PID"

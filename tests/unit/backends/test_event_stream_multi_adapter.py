@@ -37,6 +37,8 @@ class _StubAdapter:
         self.capabilities = frozenset(
             {Capability.INTERACTIVE_STREAM, Capability.TRANSCRIPT}
         )
+        if name == "codex":
+            self.capabilities |= {Capability.ROLLOUT_PROJECTION}
         self._events = events_to_yield or []
         self._raises = raises
         self.scan_count = 0
@@ -417,6 +419,67 @@ async def test_task_complete_binds_codex_row_and_is_idle_before_publish(
         assert projected.last_assistant_msg == "finished"
     assert observed_statuses == [SessionStatus.IDLE]
     assert observed_csm_ids == [csm_sid]
+    await engine.dispose()
+
+
+async def test_exact_codex_rollout_repairs_a_stale_external_id(
+    tmp_path, monkeypatch,
+):
+    """The artifact path is definitive when a pre-fix row split its identity.
+
+    NotificationBus used to replace ``external_session_id`` without replacing
+    ``rollout_path``.  A later event from the row's actual rollout must heal
+    that stale id instead of perpetuating a hybrid session.
+    """
+    monkeypatch.setenv("CSM_ENABLE_CODEX", "1")
+    rollout = str(tmp_path / "rollout-real.jsonl")
+    event = Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC),
+        session_id="real-thread",
+        project_path="/tmp/project",
+        payload={
+            "backend": "codex",
+            "rollout_path": rollout,
+            "assistant_text": "real reply",
+        },
+    )
+    adapter = _StubAdapter("codex", [event])
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'projection-repair.db'}"
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sm = async_sessionmaker(engine, expire_on_commit=False)
+    async with sm() as db:
+        row = Session(
+            id="split-row",
+            cwd="/tmp/project",
+            type=SessionType.INTERACTIVE,
+            status=SessionStatus.RUNNING,
+            agent="codex",
+            external_session_id="stale-other-thread",
+            rollout_path=rollout,
+            pid=123,
+        )
+        db.add(row)
+        await db.commit()
+
+    es = EventStream(
+        projects_root=tmp_path,
+        adapter_registry=AdapterRegistry([adapter]),
+        sessionmaker=sm,
+        seed_stale_history_as_idle=False,
+    )
+    await es._tick_once()
+
+    async with sm() as db:
+        repaired = await db.get(Session, "split-row")
+        assert repaired is not None
+        assert repaired.external_session_id == "real-thread"
+        assert repaired.rollout_path == rollout
+        assert repaired.last_assistant_msg == "real reply"
+    assert event.payload["csm_session_id"] == "split-row"
     await engine.dispose()
 
 

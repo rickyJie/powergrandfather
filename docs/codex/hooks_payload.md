@@ -1,5 +1,37 @@
 # Codex hooks — verified reference (codex-cli 0.145.0)
 
+## Managed identity observers (2026-10-15)
+
+CSM now injects `SessionStart` and `UserPromptSubmit` observers into newly
+spawned Codex terminal sessions. Each invocation writes metadata-only receipts
+under `<codex_home>/csm-identities/<csm_session_id>/`. The event projector checks
+the managed process PID and `/proc` start time, the exact rollout's session_meta,
+and its non-subagent origin before changing the thread binding. It permits
+resuming an exited owner, but never takes a thread held by another live session.
+Pending identity events use the existing bounded projection queue; historical
+resume events and late events from the previous thread cannot create a fresh
+notification or undo a switch.
+
+Only the two injected session-flags hooks receive matching `trusted_hash`
+entries. No `--dangerously-bypass-hook-trust` flag or persistent user config
+edit is required. The hash follows the normalized identity in
+[Codex 0.160.1 discovery.rs](https://github.com/openai/codex/blob/rust-v0.160.1/codex-rs/hooks/src/engine/discovery.rs).
+An opt-in native contract test verifies scoped trust, two threads in one process,
+and resuming the first thread using an isolated CODEX_HOME and local fake model:
+
+```sh
+CSM_TEST_CODEX_IDENTITY_NATIVE=1 python -m pytest tests/integration/test_codex_identity_native.py
+```
+
+Existing CLI processes do not acquire new startup flags when the backend loads
+new code. They retain the legacy fd-based fallback; explicit binding is still
+available. New or re-created CLI processes receive the observers. Backend and
+CLI restarts remain the user's decision. Completion and tool state continue to
+come from rollout events, not from these observers.
+
+The remainder is the older 0.145.0 investigation, including the reasons the
+original broad hook integration was not enabled at that time.
+
 **Status:** confirmed by live capture, 2026-08-25. Everything below was
 observed, not inferred. The previous revision of this doc was a "what we
 know / TODO" sketch and several of its guesses were wrong; the corrections

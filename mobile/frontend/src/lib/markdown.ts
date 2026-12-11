@@ -14,6 +14,7 @@
 import MarkdownIt from "markdown-it";
 import DOMPurify from "dompurify";
 import { createHighlighterCore } from "shiki/core";
+import { filesApi } from "@/api/files";
 
 // Default color is the light theme (inline styles); the dark theme is emitted
 // as `--shiki-dark*` CSS custom properties. `html.dark` CSS (see styles) flips
@@ -136,8 +137,14 @@ function scanFenceLangs(text: string): Set<string> {
 type MD = InstanceType<typeof MarkdownIt>;
 let md: MD | null = null;
 
+// markdown-it's own `exports` map has no `./lib/*` entry, so `Token` and
+// `StateCore` cannot be imported by path. Derive them from the rule signature
+// instead — same types, no subpath import to break on the next minor.
+type StateCore = Parameters<Parameters<MD["core"]["ruler"]["push"]>[1]>[0];
+type Token = StateCore["tokens"][number];
+
 function buildMd(hl: HL): MD {
-  return new MarkdownIt({
+  const instance = new MarkdownIt({
     html: false,
     linkify: true,
     breaks: true,
@@ -157,9 +164,169 @@ function buildMd(hl: HL): MD {
       }
     },
   });
+  installFilePathRule(instance);
+  return instance;
+}
+
+// ---------------------------------------------------------------------------
+// Bare file paths in prose
+//
+// A path is only tappable if it is an `<a>`: the DOMPurify hook below is what
+// annotates anchors with `data-file-path`, and MessageBubble delegates clicks
+// off that attribute. markdown-it's `linkify` covers URLs and emails only, so
+// a path claude merely PRINTS —
+//
+//     • 完整文件路径：/srv/reports/.../index.html
+//
+// — stayed plain text with nothing to tap. This never showed on the desktop
+// because the surface there is the xterm terminal, which regex-scans raw
+// buffer lines (`frontend/src/composables/useXtermFileLinks.ts`); the phone
+// has no terminal, it has this renderer, and the capability was simply absent
+// rather than broken.
+//
+// The patterns are the terminal's, deliberately unchanged, including the
+// left-boundary lookbehind that stops `csm/api/files.py` having its middle `/`
+// read as the start of an absolute path, and the `(?!\/)` that keeps a `://`
+// scheme body out. Keeping them identical means a path that is clickable in
+// the terminal is clickable here, which is the only rule a user can hold.
+const PATH_ALTERNATIVES = [
+  // OSS objects use the same in-app preview as local files.
+  /s3:\/\/[A-Za-z0-9._-]+\/(?:[A-Za-z0-9._\-/]*[A-Za-z0-9_\-/])?/,
+  // Absolute, and `~/` which the backend expands.
+  /(?<![A-Za-z0-9_.\-/~])(?:\/(?!\/)|~\/)[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,10}\b/,
+  // Explicitly relative: ./x.py, ../x.py
+  /(?<![A-Za-z0-9_.\-/~:])\.{1,2}\/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,10}\b/,
+  // Dotfile-rooted: .claude/skills/foo/SKILL.md
+  /(?<![A-Za-z0-9_.\-/~:])\.[A-Za-z0-9_\-]+(?:\/[A-Za-z0-9_.\-]+)+\.[A-Za-z0-9]{1,10}\b/,
+  // Bare relative: backend/csm/api/files.py. First segment forbids `.` so
+  // `example.com/foo.html` cannot start at `example`.
+  /(?<![A-Za-z0-9_.\-/~:])[A-Za-z0-9_\-]+(?:\/[A-Za-z0-9_.\-]+)+\.[A-Za-z0-9]{1,10}\b/,
+];
+// A trailing `:line[:col]` is swept into the match so it reaches
+// `fileTargetFromHref`, which splits it off and scrolls the preview there.
+const FILE_PATH_RE = new RegExp(
+  `(?:${PATH_ALTERNATIVES.map((re) => `(?:${re.source})`).join("|")})(?::\\d+(?::\\d+)?)?`,
+  "g",
+);
+
+function textToken(state: StateCore, content: string, level: number): Token {
+  const token = new state.Token("text", "", 0);
+  token.content = content;
+  token.level = level;
+  return token;
+}
+
+/** Wrap `inner` in an anchor pointing at `href`. */
+function anchored(
+  state: StateCore,
+  href: string,
+  level: number,
+  inner: Token[],
+): Token[] {
+  const open = new state.Token("link_open", "a", 1);
+  open.attrSet("href", ossPath(href) ? filesApi.previewUrl(href) : href);
+  open.level = level;
+  const close = new state.Token("link_close", "a", -1);
+  close.level = level;
+  // NB: this bypasses markdown-it's `validateLink`, which only runs in the
+  // `link` inline rule. Safe here and only here, because the href is not user
+  // text — it is a slice matched by the patterns above, which admit nothing
+  // outside `[A-Za-z0-9_.\-/~:]` and so cannot carry a scheme.
+  return [open, ...inner, close];
+}
+
+/** Split a text token around every path it contains. Null when it has none. */
+function linkifyText(state: StateCore, token: Token): Token[] | null {
+  const text = token.content;
+  const out: Token[] = [];
+  let last = 0;
+  let match: RegExpExecArray | null;
+  FILE_PATH_RE.lastIndex = 0;
+  while ((match = FILE_PATH_RE.exec(text)) !== null) {
+    // Only link what the click handler can actually open. Without this an
+    // app route that happens to look like a file (`/api/x.json`) would become
+    // an ordinary anchor and a tap would NAVIGATE OUT of the chat — worse
+    // than the inert text it replaced.
+    if (!fileTargetFromHref(match[0])) continue;
+    if (match.index > last) {
+      out.push(textToken(state, text.slice(last, match.index), token.level));
+    }
+    out.push(
+      ...anchored(state, match[0], token.level, [
+        textToken(state, match[0], token.level + 1),
+      ]),
+    );
+    last = match.index + match[0].length;
+  }
+  if (!out.length) return null;
+  if (last < text.length) {
+    out.push(textToken(state, text.slice(last), token.level));
+  }
+  return out;
+}
+
+/**
+ * Wrap an inline-code span in an anchor — but only when the span is a path and
+ * nothing else. Claude writes paths as `` `backend/csm/api/files.py` `` at
+ * least as often as bare, so leaving code spans alone would miss most of them;
+ * splitting INSIDE one would be wrong, because a code span is a single opaque
+ * run and a fragment of it is not a file.
+ */
+function linkifyCode(state: StateCore, token: Token): Token[] | null {
+  const content = token.content.trim();
+  FILE_PATH_RE.lastIndex = 0;
+  const match = FILE_PATH_RE.exec(content);
+  if (!match || match.index !== 0 || match[0].length !== content.length) return null;
+  if (!fileTargetFromHref(content)) return null;
+  return anchored(state, content, token.level, [token]);
+}
+
+function installFilePathRule(instance: MD): void {
+  // Pushed, so it runs after `linkify` and after `text_join` has merged
+  // adjacent text tokens — scanning half a run would miss paths that straddle
+  // the seam. Only `inline` tokens are visited, which is what keeps fenced
+  // code out of reach: a fence is its own block token and its body is Shiki's
+  // markup, not children.
+  instance.core.ruler.push("csm_file_paths", (state) => {
+    for (const block of state.tokens) {
+      if (block.type !== "inline" || !block.children) continue;
+      const children = block.children;
+      const out: Token[] = [];
+      let linkDepth = 0;
+      let changed = false;
+      for (const child of children) {
+        if (child.type === "link_open") {
+          linkDepth++;
+          const href = child.attrGet("href");
+          if (typeof href === "string" && ossPath(href)) child.attrSet("href", filesApi.previewUrl(href));
+        }
+        else if (child.type === "link_close") linkDepth--;
+        // Never nest an anchor inside one the author already wrote.
+        const eligible =
+          linkDepth === 0 && (child.type === "text" || child.type === "code_inline");
+        const replacement = !eligible
+          ? null
+          : child.type === "text"
+            ? linkifyText(state, child)
+            : linkifyCode(state, child);
+        if (!replacement) {
+          out.push(child);
+          continue;
+        }
+        changed = true;
+        out.push(...replacement);
+      }
+      if (changed) block.children = out;
+    }
+  });
 }
 
 let hookInstalled = false;
+
+function ossPath(href: string): boolean {
+  return /^s3:\/\/[A-Za-z0-9._-]+\/[A-Za-z0-9._\-/]*$/.test(href)
+    && !href.slice("s3://".length).split("/").some((part) => part === "." || part === "..");
+}
 
 export interface FileLinkTarget {
   path: string;
@@ -176,6 +343,9 @@ const FILE_NAME_RE = /(?:^|\/)(?:README|LICENSE|Makefile|Dockerfile|AGENTS\.md)$
 export function fileTargetFromHref(href: string): FileLinkTarget | null {
   let value = (href || "").trim();
   if (!value || value.startsWith("#")) return null;
+  const ossPrefix = "/api/files/oss/view/";
+  if (value.startsWith(ossPrefix)) value = "s3://" + value.slice(ossPrefix.length);
+  if (ossPath(value)) return { path: value, line: null };
 
   // Parse this while the query is still encoded. Decoding the entire href
   // first would turn an encoded `&` in a valid filename into a query separator.

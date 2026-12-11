@@ -19,6 +19,15 @@ const PAGE = 100;
 export const LIVE_STATUSES = "starting,running,idle,waiting_input,waiting_auth";
 export const LIVE = new Set(LIVE_STATUSES.split(","));
 
+// The terminal states — the complement of LIVE over SessionStatus. Derived
+// from the same source as above for the same reason: a status in neither set
+// would vanish from the drawer entirely.
+export const CLOSED_STATUSES = "crashed,exited,orphaned";
+/** How many recently-closed sessions the drawer shows without being asked.
+ *  Small on purpose: this is "what was I just doing", not a history browser —
+ *  the full list is still one tap away and costs 100 rows over the tunnel. */
+export const RECENT_CLOSED_LIMIT = 7;
+
 export const useSessionsStore = defineStore("sessions", () => {
   /**
    * The ONE copy of every session row this client knows about, keyed by id.
@@ -67,7 +76,14 @@ export const useSessionsStore = defineStore("sessions", () => {
   );
 
   function prune() {
-    const keep = new Set([...order.value, ...pinned.value]);
+    // recentClosed too: those ids are never in `order` (the live refresh does
+    // not ask for closed rows), so without this the section's rows are
+    // evicted from `byId` on the very next refresh and render as blanks.
+    const keep = new Set([
+      ...order.value,
+      ...pinned.value,
+      ...recentClosed.value,
+    ]);
     for (const id of Object.keys(byId.value)) {
       if (!keep.has(id)) delete byId.value[id];
     }
@@ -107,6 +123,41 @@ export const useSessionsStore = defineStore("sessions", () => {
       error.value = true;
     } finally {
       loading.value = false;
+    }
+  }
+
+  /**
+   * The last few closed sessions, fetched alongside the live list.
+   *
+   * Kept as its own id list rather than filtered out of `order`: `order` is
+   * whatever the last query returned, and the live refresh deliberately asks
+   * only for live rows — a closed session would never appear in it. These
+   * rows still land in `byId`, so every reader (titles, unread badges, WS
+   * pushes) works on them unchanged.
+   *
+   * Ordered by the SERVER on `ended_at`. Sorting here would be wrong on the
+   * first render and right on the second, and `ended_at` can be null on an
+   * orphaned row, which is precisely the row a client-side sort misplaces.
+   */
+  const recentClosed = ref<string[]>([]);
+  const recentClosedItems = computed<SessionRow[]>(() =>
+    recentClosed.value.map((id) => byId.value[id]).filter(Boolean),
+  );
+
+  async function loadRecentClosed() {
+    try {
+      const res = await sessionsApi.list({
+        ...filter.value,
+        status: CLOSED_STATUSES,
+        order: "ended_at",
+        limit: RECENT_CLOSED_LIMIT,
+        offset: 0,
+      });
+      for (const row of res.items) byId.value[row.id] = row;
+      recentClosed.value = res.items.map((r) => r.id);
+    } catch {
+      // A convenience section. Failing it must not mark the whole drawer
+      // broken — the live list above is what the error banner is about.
     }
   }
 
@@ -199,6 +250,9 @@ export const useSessionsStore = defineStore("sessions", () => {
     error,
     filter,
     historyLoaded,
+    recentClosed,
+    recentClosedItems,
+    loadRecentClosed,
     refresh,
     loadHistory,
     loadMore,

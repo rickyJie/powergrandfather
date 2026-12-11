@@ -1,0 +1,5 @@
+{
+  "name": "pgf-opencode-session-observer",
+  "type": "module",
+  "exports": { "./tui": "./tui.js" }
+}

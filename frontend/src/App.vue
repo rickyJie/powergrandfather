@@ -8,6 +8,7 @@ import ToastStack from './components/ToastStack.vue'
 import NotificationPanel from './components/NotificationPanel.vue'
 import FirstRunWizard from './components/FirstRunWizard.vue'
 import WorktimeWidget from './components/WorktimeWidget.vue'
+import ResourceWidget from './components/ResourceWidget.vue'
 import PwaStatus from './components/PwaStatus.vue'
 import { useTheme } from './composables/useTheme'
 import { useTabBadge } from './composables/useTabBadge'
@@ -99,7 +100,10 @@ onMounted(() => {
           🔔<span v-if="unread" class="bell-dot" :class="{ perm: permPending }"></span>
         </button>
       </div>
-      <WorktimeWidget class="topbar-worktime" />
+      <div class="topbar-live">
+        <ResourceWidget />
+        <WorktimeWidget class="topbar-worktime" />
+      </div>
     </div>
 
     <div class="body">
@@ -185,7 +189,13 @@ onMounted(() => {
 }
 .topbar .stats { color: var(--ink-mute); font-size: 13px; flex: 1; }
 .topbar .right { display: flex; align-items: center; gap: 6px; }
-.topbar .topbar-worktime { margin-left: auto; }
+.topbar .topbar-live {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  min-width: 0;
+}
 .topbar kbd {
   font-family: 'Geist Mono', monospace;
   font-size: 11px;

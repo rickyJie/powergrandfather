@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 from csm.adapters.jsonl_tail import JsonlTailer, RawRecord
+from csm.backends.base import Capability
+from csm.core.codex_events import is_codex_async_choice, recover_codex_async_choices
 from csm.core.events import Event, EventType
 from csm.core.transcript_provenance import is_headless_session, is_injected_user_record
 from csm.models import FileState
@@ -45,6 +47,14 @@ _MIN_TAIL_SLEEP_SEC = 0.05
 _DurableFileState = tuple[str, int, float, str | None]
 
 # ---- helpers ----
+def _choice_requests(choice: dict) -> list[dict]:
+    return [{k: v for k, v in choice.items() if k != "queued"}, *choice.get("queued", [])]
+
+
+def _choice_queue(requests: list[dict]) -> dict | None:
+    return {**requests[0], "queued": requests[1:]} if requests else None
+
+
 _HIT_LIMIT_RE = re.compile(r"hit your limit", re.IGNORECASE)
 _RESET_RE = re.compile(r"resets\s+(\d{1,2}:\d{2})\s*(am|pm)?\s*\(([^)]+)\)", re.IGNORECASE)
 
@@ -56,6 +66,40 @@ def _parse_ts(s: str | None) -> datetime | None:
         return datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _process_tree_has_open_file(pid: int, path: str) -> bool:
+    """Prove a rollout belongs to a managed CLI process (or its child).
+
+    Codex's Node launcher owns the Session PID while its native child keeps
+    the JSONL descriptor open. A cwd match alone cannot distinguish two
+    independent Codex sessions in the same project after `/clear`.
+    """
+    if not path.startswith("/") or not Path("/proc").is_dir():
+        return False
+    pending = [pid]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current in seen or current <= 0:
+            continue
+        seen.add(current)
+        proc = Path("/proc") / str(current)
+        try:
+            for fd in (proc / "fd").iterdir():
+                try:
+                    if os.readlink(fd) == path:
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        try:
+            children = (proc / "task" / str(current) / "children").read_text()
+            pending.extend(int(child) for child in children.split())
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def _extract_text(content: Any) -> str:
@@ -169,6 +213,9 @@ class EventStream:
         # restart doesn't re-read every JSONL from offset=0 (which would cause
         # subscribers like TokenAggregator to duplicate every historical row).
         self._sm = sessionmaker
+        self._codex_turns: dict[str, str] = {}
+        self._codex_tools: dict[str, dict[str, str]] = {}
+        self._unbound_codex_events: list[Event] = []
         self._flush_interval = flush_interval_sec
         self._last_flush_ts: float = 0.0
         # What `file_state` already holds, so a flush can send only the rows
@@ -258,12 +305,59 @@ class EventStream:
     # ---- lifecycle ----
     async def start(self) -> None:
         await self._restore_file_state()
+        await self._restore_codex_questions()
         if self._seed_stale_history_as_idle:
             self._seed_idle_emitted_from_history()
         if self._tail_task is None:
             self._tail_task = asyncio.create_task(self._tail_loop(), name="csm-event-tail")
         if self._watchdog_task is None:
             self._watchdog_task = asyncio.create_task(self._watchdog_loop(), name="csm-event-watchdog")
+
+    async def _restore_codex_questions(self) -> None:
+        """Reconcile legacy choice rows without replaying their lifecycle events."""
+        if self._sm is None or not self._durable_file_state:
+            return
+        from sqlalchemy import JSON, select
+
+        from csm.models.session import Session, SessionStatus
+
+        async with self._sm() as db:
+            rows = (await db.execute(select(
+                Session.id, Session.agent, Session.external_session_id,
+                Session.rollout_path, Session.pending_choice,
+            ).where(
+                Session.pending_choice != JSON.NULL,
+                Session.status.in_([SessionStatus.IDLE, SessionStatus.RUNNING, SessionStatus.WAITING_INPUT]),
+            ))).all()
+        for sid, agent, external_id, path, pending in rows:
+            checkpoint = self._durable_file_state.get(path or "")
+            if not pending or not checkpoint or checkpoint[0] != agent or checkpoint[3] != external_id:
+                continue
+            if Capability.ROLLOUT_PROJECTION not in self.adapter_capabilities(agent):
+                continue
+            requests = _choice_requests(pending)
+            legacy_ids = {q["tool_id"] for q in requests if is_codex_async_choice(q)
+                          and "from_previous_turn" not in q and isinstance(q.get("tool_id"), str)}
+            if not legacy_ids:
+                continue
+            recovered, superseded = await asyncio.to_thread(
+                recover_codex_async_choices, path, checkpoint[1], legacy_ids,
+            )
+            if not recovered:
+                continue
+            remaining = []
+            for q in requests:
+                tool_id = q.get("tool_id")
+                if tool_id in superseded:
+                    continue
+                if tool_id in recovered:
+                    q = {**q, "from_previous_turn": recovered[tool_id]}
+                remaining.append(q)
+            async with self._sm() as db:
+                row = await db.get(Session, sid)
+                if row is not None and row.pending_choice == pending and row.rollout_path == path:
+                    row.pending_choice = _choice_queue(remaining)
+                    await db.commit()
 
     async def stop(self) -> None:
         self._stopping.set()
@@ -656,9 +750,9 @@ class EventStream:
                 break
 
     def _ingesting_adapters(self, *, enabled_only: bool = True) -> list[Any]:
-        """Registered adapters that actually have a transcript to tail.
+        """Registered adapters with a transcript or a native event store.
 
-        An adapter without `Capability.TRANSCRIPT` produces nothing, so
+        An adapter without `Capability.TRANSCRIPT` or `EVENTS` produces nothing, so
         polling it is at best wasted work and at worst harmful: a second
         adapter reading the SAME corpus double-ingests, which surfaces as
         duplicated messages and double-counted usage, not as an error. The
@@ -667,10 +761,10 @@ class EventStream:
         from csm.backends.base import Capability
 
         pool = self._registry.enabled() if enabled_only else self._registry.all()
-        return [a for a in pool if Capability.TRANSCRIPT in a.capabilities]
+        return [a for a in pool if a.capabilities & {Capability.TRANSCRIPT, Capability.EVENTS}]
 
     async def _tick_once(self) -> None:
-        """Fan out `scan_events()` across every transcript-bearing adapter
+        """Fan out `scan_events()` across transcript and native-event adapters
         concurrently, then emit whatever they produced.
 
         Concurrency + isolation (backend-review P0): each adapter runs in
@@ -684,7 +778,7 @@ class EventStream:
             adapters = self._ingesting_adapters()
             if adapters:
                 results = await asyncio.gather(
-                    *(asyncio.to_thread(a.scan_events) for a in adapters),
+                    *(self._scan_adapter_events(a) for a in adapters),
                     return_exceptions=True,
                 )
                 for adapter, result in zip(adapters, results, strict=True):
@@ -708,7 +802,10 @@ class EventStream:
                     # in the tick).
                     await self._project_adapter_events(events, adapter.name)
                     for ev in events:
-                        await self.emit(ev)
+                        ev.payload.pop("_opencode_owner", None)
+                        ev.payload.pop("_pi_owner", None)
+                        if not ev.payload.get("_projection_deferred") and not (ev.payload.get("opencode_state") or ev.payload.get("pi_state")):
+                            await self.emit(ev)
             # Even in registry mode, the legacy tailer keeps running so
             # `_handle_record` can populate `_session_meta` (used by the
             # watchdog + introspection). Draining below is a no-op if
@@ -743,6 +840,30 @@ class EventStream:
                 payload={"jsonl_path": path},
             ))
 
+    async def _scan_adapter_events(self, adapter):
+        managed_scan = getattr(adapter, "scan_managed_events", None)
+        if adapter.name not in {"opencode", "pi"} or not callable(managed_scan) or self._sm is None:
+            return await asyncio.to_thread(adapter.scan_events)
+        from sqlalchemy import select
+
+        from csm.models import Session
+        from csm.models.conversation import RuntimeBinding
+        from csm.models.session import SessionStatus
+
+        async with self._sm() as db:
+            rows = (await db.execute(select(Session).where(
+                Session.agent == adapter.name, Session.pid.is_not(None),
+                Session.external_session_id.is_not(None), Session.superseded_by.is_(None),
+                Session.status.in_([SessionStatus.STARTING, SessionStatus.RUNNING,
+                                   SessionStatus.IDLE, SessionStatus.WAITING_INPUT, SessionStatus.WAITING_AUTH]),
+                ~Session.runtime_binding.has(RuntimeBinding.control_kind != "pty"),
+            ))).scalars().all()
+            owners = [{"id": row.id, "pid": row.pid, "cwd": row.cwd,
+                       "native": row.external_session_id,
+                       "started": row.started_at.replace(tzinfo=UTC).timestamp()}
+                      for row in rows]
+        return await asyncio.to_thread(managed_scan, owners)
+
     async def _project_adapter_events(
         self,
         events: list[Event],
@@ -756,7 +877,7 @@ class EventStream:
         this projection is the authoritative backstop; codex has no hooks at
         all. Transitions: user message -> RUNNING, assistant complete -> IDLE.
         Also lazily binds external_session_id / rollout_path (exact ids win; cwd
-        fallback restricted to the newest live unbound row for the adapter).
+        Codex cwd fallback is restricted to a sole live unbound row).
 
         backend-review W1: each event used to open its own session + commit, so
         a burst of N events was N serialized SQLite writes that monopolized the
@@ -772,6 +893,10 @@ class EventStream:
         """
         if self._sm is None:
             return
+        uses_rollout = Capability.ROLLOUT_PROJECTION in self.adapter_capabilities(adapter_name)
+        queued = self._unbound_codex_events if uses_rollout else []
+        if uses_rollout:
+            self._unbound_codex_events = []
         projectable = [
             e for e in events
             if e.type in {
@@ -779,8 +904,12 @@ class EventStream:
                 EventType.MESSAGE_USER_SENT,
                 EventType.MESSAGE_ASSISTANT_DONE,
                 EventType.SESSION_TOOL_PROGRESS,
+                EventType.SESSION_TURN_STARTED,
+                EventType.SESSION_WAITING_INPUT,
+                EventType.TOOL_COMPLETED,
             }
         ]
+        projectable = [*queued, *projectable]
         if not projectable:
             return
 
@@ -789,6 +918,8 @@ class EventStream:
         # (row_id, (agent, external_id)) for adapters holding EXTERNAL_TITLE
         title_syncs: list[tuple[str, tuple[str, str]]] = []
         sid_payloads: list[tuple[Event, str]] = []   # (event, row_id) set post-commit
+        snapshots: dict[str, dict] = {}
+        identity_cache: dict = {}
         try:
             async with self._sm() as db:
                 for ev in projectable:
@@ -798,7 +929,7 @@ class EventStream:
                         # unique-constraint conflict for THIS event and rolls
                         # back only it, leaving the rest of the tick intact.
                         async with db.begin_nested():
-                            res = await self._stage_projection(db, ev, adapter_name)
+                            res = await self._stage_projection(db, ev, adapter_name, identity_cache)
                             await db.flush()
                     except IntegrityError:
                         log.warning(
@@ -813,11 +944,33 @@ class EventStream:
                         )
                         continue
                     if res is None:
+                        if ev.payload.get("native_store"):
+                            # Native SQLite also contains mobile ACP turns and
+                            # unmanaged CLI sessions. Only publish exact PTY owners.
+                            ev.payload["_projection_deferred"] = True
+                        if ev.payload.pop("_defer_projection", False):
+                            ev.payload["_projection_deferred"] = True
+                            self._unbound_codex_events.append(ev)
+                            if len(self._unbound_codex_events) > 512:
+                                self._unbound_codex_events.pop(0)
+                                log.warning("Codex unbound projection queue overflow")
                         continue
                     row_id, title_src = res
+                    ev.payload.pop("_projection_deferred", None)
                     sid_payloads.append((ev, row_id))
                     if title_src:
                         title_syncs.append((row_id, title_src))
+                if sid_payloads:
+                    from sqlalchemy import select
+
+                    from csm.models import Session
+                    rows = (await db.execute(select(Session).where(
+                        Session.id.in_({sid for _, sid in sid_payloads})
+                    ))).scalars().all()
+                    snapshots = {row.id: {"status": row.status.value, "title": row.title,
+                                          "current_tool": row.current_tool,
+                                          "pending_choice": row.pending_choice,
+                                          "last_assistant_msg": row.last_assistant_msg} for row in rows}
                 await db.commit()
         except Exception:
             log.exception(
@@ -830,6 +983,14 @@ class EventStream:
         # instead of refetching Active + Auto + History for every turn event.
         for ev, row_id in sid_payloads:
             ev.payload["csm_session_id"] = row_id
+            if row_id in snapshots:
+                ev.payload["session_state"] = snapshots[row_id]
+        # Ambiguous events were withheld from subscribers. Publish them once
+        # with the precise row identity so worktime and UI use the same owner.
+        queued_ids = {id(ev) for ev in queued}
+        for ev, _row_id in sid_payloads:
+            if id(ev) in queued_ids:
+                await self.emit(ev)
         # Adapter-held title file-IO OUTSIDE the txn (slow separate-store scan).
         for row_id, (agent, ext) in title_syncs:
             await self._sync_adapter_held_title(row_id, agent, ext)
@@ -839,6 +1000,7 @@ class EventStream:
         db: Any,
         event: Event,
         adapter_name: str,
+        identity_cache: dict | None = None,
     ) -> tuple[str, tuple[str, str] | None] | None:
         """Stage one event's Session mutations on the shared ``db`` (NO commit).
 
@@ -849,7 +1011,7 @@ class EventStream:
         from sqlalchemy import select
 
         from csm.models import Session
-        from csm.models.session import SessionStatus
+        from csm.models.session import SessionStatus, SessionType
 
         live_statuses = (
             SessionStatus.STARTING,
@@ -862,6 +1024,46 @@ class EventStream:
         event_agent = str(
             payload.get("agent") or payload.get("backend") or adapter_name
         )
+        uses_rollout = Capability.ROLLOUT_PROJECTION in self.adapter_capabilities(event_agent)
+        state = (payload.get("opencode_state") or payload.get("_opencode_owner")
+                 or payload.get("pi_state") or payload.get("_pi_owner")) if event_agent in {"opencode", "pi"} else None
+        owned_row = None
+        if state:
+            from csm.models.conversation import RuntimeBinding
+            if event_agent == "opencode":
+                from csm.backends.opencode.state import process_start
+            else:
+                from csm.utils.process_identity import process_start
+
+            row = await db.get(Session, state["id"])
+            if (row is None or row.agent != event_agent or row.pid != state["pid"]
+                    or row.status not in live_statuses or row.superseded_by
+                    or row.cwd != event.project_path or state["native"] != event.session_id):
+                return None
+            if await asyncio.to_thread(process_start, row.pid) != state["process_start"]:
+                return None
+            binding = await db.scalar(select(RuntimeBinding).where(RuntimeBinding.session_id == row.id))
+            if binding and binding.control_kind != "pty":
+                return None
+            occupied = await db.scalar(select(Session.id).where(
+                Session.agent == event_agent, Session.external_session_id == event.session_id,
+                Session.id != row.id, Session.status.in_(live_statuses),
+            ).limit(1))
+            if occupied:
+                return None
+            if row.external_session_id != event.session_id:
+                row.external_session_id = event.session_id
+                row.last_assistant_msg = None
+                row.pending_choice = None
+            if payload.get("opencode_state") or payload.get("pi_state"):
+                row.status = SessionStatus(state["status"])
+                row.current_tool = state["tool"] if row.status == SessionStatus.RUNNING else None
+                if row.status == SessionStatus.IDLE:
+                    row.pending_choice = None
+                # Internal repair only; SessionWatcher publishes the normal row
+                # diff. Do not publish tool-progress or replay completion notices.
+                return row.id, None
+            owned_row = row
         rollout_path_raw = payload.get("rollout_path")
         rollout_path = (
             str(rollout_path_raw)
@@ -869,16 +1071,83 @@ class EventStream:
             else None
         )
 
-        row = None
+        row = owned_row
+        matched_by_rollout = False
+        # Explicit receipts survive a closed rollout fd and in-terminal
+        # /resume. PID start time binds each receipt to this process lifetime;
+        # the reader also validates session_meta and excludes child agents.
+        identities = {}
+        managed_identities = False
+        if uses_rollout and event.project_path and rollout_path:
+            from csm.backends.codex.identity import read_identity
+            from csm.core.paths import codex_home
+
+            candidates = (await db.execute(select(Session).where(
+                Session.agent == event_agent, Session.cwd == event.project_path,
+                Session.status.in_(live_statuses), Session.superseded_by.is_(None),
+            ))).scalars().all()
+            for candidate in candidates:
+                target = codex_home() / "csm-identities" / candidate.id
+                managed_identities = managed_identities or target.is_dir()
+                cache = identity_cache if identity_cache is not None else {}
+                key = (candidate.id, candidate.pid)
+                if key not in cache:
+                    cache[key] = await asyncio.to_thread(read_identity, target, candidate.pid)
+                receipt = cache[key]
+                if receipt:
+                    identities[candidate.id] = receipt
+            owners = [c for c in candidates if identities.get(c.id, {}).get("thread_id") == event.session_id
+                      and identities[c.id]["rollout_path"] == rollout_path]
+            if len(owners) > 1:
+                log.warning("Codex identity conflict: thread=%s has multiple live receipts", event.session_id)
+                payload["_projection_deferred"] = True
+                return None
+            if owners:
+                owner = owners[0]
+                occupied = await db.scalar(select(Session.id).where(
+                    Session.agent == event_agent, Session.external_session_id == event.session_id,
+                    Session.status.in_(live_statuses), Session.id != owner.id,
+                ).limit(1))
+                if occupied:
+                    log.warning("Codex identity conflict: thread=%s already has a live owner", event.session_id)
+                    payload["_projection_deferred"] = True
+                    return None
+                row = owner
+                if row.external_session_id != event.session_id or row.rollout_path != rollout_path:
+                    if event.ts.timestamp() < identities[row.id].get("observed_at", 0) - 5:
+                        payload["_projection_deferred"] = True
+                        return None  # Resume history must not trigger fresh notifications.
+                    row.external_session_id = event.session_id
+                    row.rollout_path = rollout_path
+                    row.current_tool = None
+                    row.pending_choice = None
+                    row.last_assistant_msg = None
+                    self._codex_turns.pop(row.id, None)
+                    self._codex_tools.pop(row.id, None)
         # Fast path: post-spawn bind already persisted the CLI id.
-        if event.session_id:
+        if row is None and event.session_id:
             stmt = select(Session).where(
                 Session.external_session_id == event.session_id,
                 Session.agent == event_agent,
                 Session.superseded_by.is_(None),
                 Session.status.in_(live_statuses),
             )
+            if payload.get("native_store"):
+                from csm.models.conversation import RuntimeBinding
+
+                stmt = stmt.where(~Session.runtime_binding.has(
+                    RuntimeBinding.control_kind != "pty"
+                ))
             row = (await db.execute(stmt)).scalar_one_or_none()
+
+        if row is not None and row.id in identities:
+            current = identities[row.id]
+            if current["thread_id"] != event.session_id or current["rollout_path"] != rollout_path:
+                payload["_projection_deferred"] = True
+                return None  # A delayed event from before /clear cannot switch back.
+
+        if payload.get("native_store") and row is None:
+            return None  # never guess ownership by cwd or adopt an ACP turn
 
         # Second exact key: the adapter artifact path.
         if row is None and rollout_path:
@@ -894,6 +1163,7 @@ class EventStream:
                 .limit(1)
             )
             row = (await db.execute(stmt)).scalars().first()
+            matched_by_rollout = row is not None
 
         # Lazy bind for the post-spawn race / continued-rollout case. Never
         # steal a row that already belongs to a different external id — and
@@ -904,8 +1174,71 @@ class EventStream:
         # session row that merely hasn't bound yet. A row CSM spawned is
         # pre-bound via `--session-id`, so it takes the fast path above and
         # never needs this.
+        # An id some row already holds is not up for grabs. The fast path above
+        # only matches LIVE rows, so once the owner goes orphaned or exited —
+        # a backend restart does exactly that while the CLI keeps running and
+        # keeps writing — its events fall through to here and the cwd rule
+        # hands them to whichever unbound row is newest in that directory.
+        # That is a brand-new session adopting the transcript of the one you
+        # started yesterday in the same repo. Checked across every status,
+        # because a dead row's transcript is still its transcript.
+        claimed = False
+        if row is None and event.session_id:
+            taken = await db.execute(
+                select(Session.id)
+                .where(
+                    Session.external_session_id == event.session_id,
+                    Session.agent == event_agent,
+                )
+                .limit(1)
+            )
+            claimed = taken.scalars().first() is not None
+
+        # `/clear` in the Codex TUI rotates the thread inside the same PTY
+        # process. The new rollout has a new id, so the exact-id match above
+        # misses, while the cwd fallback below only accepts UNBOUND rows.
+        # Require the new JSONL to be open in this Session's process tree:
+        # another Codex in the same cwd must never inherit this card.
+        if (
+            row is None and not claimed and uses_rollout
+            and event.session_id and event.project_path and rollout_path
+        ):
+            rotated = (await db.execute(
+                select(Session).where(
+                    Session.cwd == event.project_path,
+                    Session.agent == event_agent,
+                    Session.type == SessionType.INTERACTIVE,
+                    Session.external_session_id.is_not(None),
+                    Session.pid.is_not(None),
+                    Session.superseded_by.is_(None),
+                    Session.status.in_(live_statuses),
+                )
+            )).scalars().all()
+            owners = [candidate for candidate in rotated if candidate.id not in identities and await asyncio.to_thread(
+                _process_tree_has_open_file, candidate.pid, rollout_path
+            )]
+            if len(owners) == 1:
+                row = owners[0]
+                log.info(
+                    "Codex in-place thread rotation sid=%s: %s -> %s",
+                    row.id, row.external_session_id, event.session_id,
+                )
+                row.external_session_id = event.session_id
+                row.rollout_path = rollout_path
+                row.current_tool = None
+                row.pending_choice = None
+                row.last_assistant_msg = None
+                self._codex_turns.pop(row.id, None)
+                self._codex_tools.pop(row.id, None)
+            elif len(owners) > 1:
+                log.warning(
+                    "Codex rotation ambiguous: thread=%s owners=%s",
+                    event.session_id, [candidate.id for candidate in owners],
+                )
+
         if (
             row is None
+            and not claimed
             and event.project_path
             and not is_headless_session(
                 self._tailer.projects_root, event.project_path, event.session_id or ""
@@ -927,28 +1260,138 @@ class EventStream:
                 .limit(2)
             )
             candidates = list((await db.execute(stmt)).scalars().all())
-            if candidates:
+            if uses_rollout:
+                candidates = [candidate for candidate in candidates if candidate.id not in identities]
+            if len(candidates) == 1 or (candidates and not uses_rollout):
                 row = candidates[0]
-                if len(candidates) > 1:
-                    log.warning(
-                        "adapter event lazy-bind is ambiguous: "
-                        "agent=%s cwd=%s picked=%s other=%s",
-                        event_agent, event.project_path, row.id, candidates[1].id,
-                    )
+            elif candidates:
+                log.warning("adapter event lazy-bind deferred: agent=%s cwd=%s candidates=%s",
+                            event_agent, event.project_path, [c.id for c in candidates])
+                if uses_rollout:
+                    payload["_defer_projection"] = True
 
         if row is None:
+            if uses_rollout and managed_identities:
+                payload["_defer_projection"] = True
             return None
 
         if event.session_id and not row.external_session_id:
             row.external_session_id = event.session_id
+        elif (
+            uses_rollout
+            and matched_by_rollout
+            and event.session_id
+            and row.external_session_id != event.session_id
+        ):
+            # A Codex rollout's line-0 session_meta gives the definitive id for
+            # that artifact.  Older NotificationBus code could replace only
+            # ``external_session_id`` via cwd while leaving this exact path in
+            # place, creating a hybrid row.  Heal that split at the strongest
+            # available seam.  A competing live owner still trips the partial
+            # unique index in the caller's SAVEPOINT, so this cannot steal an
+            # actively-owned thread.
+            log.warning(
+                "repairing split Codex identity sid=%s external_id=%s -> %s "
+                "from exact rollout_path=%s",
+                row.id, row.external_session_id, event.session_id, rollout_path,
+            )
+            row.external_session_id = event.session_id
         if rollout_path and not row.rollout_path:
             row.rollout_path = rollout_path
 
-        if event.type == EventType.MESSAGE_USER_SENT:
+        turn_id = payload.get("turn_id")
+        if (uses_rollout and event.type == EventType.MESSAGE_ASSISTANT_DONE
+                and turn_id and self._codex_turns.get(row.id)
+                and turn_id != self._codex_turns[row.id]):
+            return None
+        if event.type == EventType.SESSION_TURN_STARTED:
+            if (uses_rollout and row.pending_choice
+                    and (not turn_id or turn_id != self._codex_turns.get(row.id))):
+                row.pending_choice = _choice_queue([
+                    {**q, "from_previous_turn": True} if is_codex_async_choice(q) else q
+                    for q in _choice_requests(row.pending_choice)
+                ])
+            if turn_id:
+                self._codex_turns[row.id] = turn_id
+                if len(self._codex_turns) > 4096:
+                    self._codex_turns.pop(next(iter(self._codex_turns)))
+            self._codex_tools.pop(row.id, None)
+            row.current_tool = None
             row.status = SessionStatus.RUNNING
             row.ended_at = None
-        elif event.type == EventType.SESSION_TOOL_PROGRESS:
+        elif event.type == EventType.MESSAGE_USER_SENT:
+            # Codex writes ``threads.title`` in a separate SQLite store.  The
+            # rollout's first real user message can become visible before that
+            # row/title does, so a one-shot external lookup here may return
+            # None and leave the live session card untitled until some later
+            # tool or turn event happens to retry it.  Use the first human
+            # message as an immediate, replaceable fallback; the post-commit
+            # external-title sync below still overwrites it once Codex's
+            # canonical title is available.  Choice replies are deliberately
+            # excluded so a bare "Yes" cannot become a recovered title.
+            existing_title = row.title.strip() if isinstance(row.title, str) else ""
+            message_text = payload.get("text")
+            if (
+                not existing_title
+                and not row.title_manual
+                and not payload.get("question_replies")
+                and self._keeps_titles_externally(event_agent)
+                and isinstance(message_text, str)
+                and message_text.strip()
+            ):
+                row.title = message_text.strip()[:200]
+            if uses_rollout and row.pending_choice and payload.get("question_replies"):
+                pending = row.pending_choice
+                remaining = []
+                for request in _choice_requests(pending):
+                    answered = set(request.get("answered_questions", []))
+                    questions = request.get("input", {}).get("questions", [])
+                    answered.update(reply["question_index"] for reply in payload["question_replies"]
+                                    if reply["tool_id"] == request.get("tool_id")
+                                    and 0 <= reply["question_index"] < len(questions))
+                    if len(answered) < len(questions):
+                        remaining.append({**request, "answered_questions": sorted(answered),
+                                          "step": next(i for i in range(len(questions)) if i not in answered)})
+                row.pending_choice = _choice_queue(remaining)
+                if row.status == SessionStatus.WAITING_INPUT and not any(q.get("isBlocking") for q in remaining):
+                    row.status = SessionStatus.RUNNING
+            elif (uses_rollout and row.pending_choice
+                  and isinstance(message_text, str) and message_text.strip()
+                  and (not turn_id or self._codex_turns.get(row.id) in (None, turn_id))):
+                # The host can deliver a free-text answer as a normal user
+                # turn. Its message carries no request ID. Retire async cards
+                # from earlier turns once the conversation moves on.
+                row.pending_choice = _choice_queue([
+                    q for q in _choice_requests(row.pending_choice)
+                    if not (is_codex_async_choice(q) and q.get("from_previous_turn"))
+                ])
+            # Codex task_started is authoritative once observed; steering or
+            # queued input must not reopen a completed turn.
+            if uses_rollout and row.id in self._codex_turns:
+                return (row.id, None)
             row.status = SessionStatus.RUNNING
+            row.ended_at = None
+        elif event.type in (EventType.SESSION_TOOL_PROGRESS, EventType.SESSION_WAITING_INPUT):
+            pending = payload.get("pending_choice")
+            if pending:
+                if uses_rollout and is_codex_async_choice(pending):
+                    pending = {"from_previous_turn": False, **pending}
+                existing = row.pending_choice
+                if existing and existing.get("tool_id") != pending.get("tool_id"):
+                    queue = existing.get("queued", [])
+                    if any(q.get("tool_id") == pending.get("tool_id") for q in queue):
+                        queue = [{**q, **pending, "step": q.get("step", 0)}
+                                 if q.get("tool_id") == pending.get("tool_id") else q for q in queue]
+                    else:
+                        queue = [*queue, pending]
+                    row.pending_choice = {**existing, "queued": queue}
+                else:
+                    row.pending_choice = {**(existing or {}), **pending, "step": existing.get("step", 0) if existing else 0,
+                                          "queued": existing.get("queued", []) if existing else []}
+            row.status = (SessionStatus.WAITING_INPUT if event.type == EventType.SESSION_WAITING_INPUT
+                          else SessionStatus.WAITING_INPUT if row.pending_choice and any(
+                              q.get("isBlocking") for q in [row.pending_choice, *row.pending_choice.get("queued", [])])
+                          else SessionStatus.RUNNING)
             tool_name = payload.get("tool_name")
             if isinstance(tool_name, str) and tool_name:
                 # Match the claude hook's `"<Tool>: <arg head>"` shape
@@ -960,11 +1403,36 @@ class EventStream:
                 if isinstance(hint, str) and hint.strip():
                     label = f"{tool_name}: {hint.strip()[:80]}"
                 row.current_tool = label[:200]
+                if uses_rollout and payload.get("call_id"):
+                    self._codex_tools.setdefault(row.id, {})[payload["call_id"]] = row.current_tool
             else:
                 row.current_tool = None
+        elif event.type == EventType.TOOL_COMPLETED:
+            active = self._codex_tools.get(row.id, {})
+            if payload.get("call_id") in active:
+                active.pop(payload["call_id"])
+                row.current_tool = next(reversed(active.values()), None)
+            pending = row.pending_choice
+            output = payload.get("output")
+            accepted = isinstance(output, dict) and output.get("accepted") is True
+            if pending and not accepted:
+                requests = [{k: v for k, v in pending.items() if k != "queued"}, *pending.get("queued", [])]
+                remaining = [q for q in requests if q.get("tool_id") != payload.get("call_id")]
+                row.pending_choice = ({**remaining[0], "queued": remaining[1:]} if remaining else None)
+                if row.status == SessionStatus.WAITING_INPUT:
+                    row.status = (SessionStatus.WAITING_INPUT if any(q.get("isBlocking") for q in remaining)
+                                  else SessionStatus.RUNNING)
         elif event.type == EventType.MESSAGE_ASSISTANT_DONE:
             row.status = SessionStatus.IDLE
             row.current_tool = None
+            self._codex_tools.pop(row.id, None)
+            if payload.get("aborted"):
+                row.pending_choice = None
+            elif row.pending_choice:
+                pending = row.pending_choice
+                remaining = [q for q in [{k: v for k, v in pending.items() if k != "queued"}, *pending.get("queued", [])]
+                             if not q.get("isBlocking")]
+                row.pending_choice = {**remaining[0], "queued": remaining[1:]} if remaining else None
             assistant_text = payload.get("assistant_text")
             if isinstance(assistant_text, str) and assistant_text:
                 row.last_assistant_msg = assistant_text[:2000]
@@ -972,7 +1440,7 @@ class EventStream:
             event.type == EventType.SESSION_STARTED
             and row.status == SessionStatus.STARTING
         ):
-            row.status = SessionStatus.RUNNING
+            row.status = SessionStatus.IDLE if uses_rollout or payload.get("idle") else SessionStatus.RUNNING
 
         # `local:7a422f9d` — an adapter that keeps titles in its own state
         # store (Capability.EXTERNAL_TITLE) is read AFTER the commit: that
@@ -989,6 +1457,21 @@ class EventStream:
         )
         return row.id, title_src
 
+    def adapter_capabilities(self, agent: str | None) -> frozenset[Capability]:
+        """Resolve capabilities for an event, including legacy registry-free callers."""
+        if agent is None:
+            return frozenset()
+        if self._registry is not None:
+            if agent in self._registry:
+                return self._registry.get(agent).capabilities
+            return frozenset()
+
+        from csm.backends.claude.adapter import ClaudeAdapter
+        from csm.backends.codex.adapter import CodexAdapter
+
+        builtins = {adapter.name: adapter.capabilities for adapter in (ClaudeAdapter, CodexAdapter)}
+        return builtins.get(agent, frozenset())
+
     def _keeps_titles_externally(self, agent: str) -> bool:
         """Does `agent`'s adapter hold titles in its own state store?
 
@@ -996,7 +1479,6 @@ class EventStream:
         directly) — those never see adapter events in the first place, so
         there is no title to sync.
         """
-        from csm.backends.base import Capability
         from csm.backends.errors import UnknownAgentError
 
         if self._registry is None:

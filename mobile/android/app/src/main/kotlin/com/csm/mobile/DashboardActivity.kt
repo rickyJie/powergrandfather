@@ -3,12 +3,11 @@ package com.csm.mobile
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
-import android.widget.TextView
+import android.view.inputmethod.InputMethodManager
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import android.Manifest
 import android.content.pm.PackageManager
@@ -19,32 +18,17 @@ import androidx.core.graphics.drawable.DrawableCompat
 import com.csm.mobile.databinding.ActivityDashboardBinding
 import com.google.android.material.snackbar.Snackbar
 
-/**
- * Single-screen dashboard modeled on the reference PGF Connector:
- *   - Title / subtitle
- *   - Status pill + one-line detail (endpoint + uptime)
- *   - Primary "Connect & open" button
- *   - Secondary row: Open web / Disconnect
- *   - 6 shortcut mini-cards (Missions / Chat / Sessions / …)
- *   - SSH key card (paste + passphrase)
- *   - Server config card (host / user / port / remote / local / token)
- *   - Footer help
- *
- * There is no separate config Activity. Save writes to ConfigStore and
- * (re)starts the tunnel service; the primary button then opens the WebView.
- */
+/** Launch PGF or manage its connection profile. */
 class DashboardActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityDashboardBinding
 
     private var currentStatus: TunnelStatus = TunnelStatus.IDLE
-    private var connectedAtMs: Long = 0L
-
-    private val uiTick = Handler(Looper.getMainLooper())
-    private val uptimeTick = object : Runnable {
-        override fun run() {
-            updateStatusDetail()
-            uiTick.postDelayed(this, 1000)
+    private var openWhenConnected = false
+    private var resumed = false
+    private val settingsBack = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            showSettings(false)
         }
     }
 
@@ -54,45 +38,49 @@ class DashboardActivity : AppCompatActivity() {
         binding = ActivityDashboardBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        showVersion()
+        onBackPressedDispatcher.addCallback(this, settingsBack)
+        showSettings(savedInstanceState?.getBoolean("settings_open") == true)
         bindAdvancedToggle()
         bindPrimaryActions()
         bindConfigForm()
+        bindOssSwitch()
         bindKeyGen()
         observeTunnelState()
         maybeRequestNotificationPermission()
-
-        // Auto-start service if we have a valid profile — user shouldn't
-        // need to hit "Save" on every launch.
-        if (ConfigStore.load()?.isValid() == true) {
-            startTunnelService()
-            maybeRequestBatteryExemption()
-        }
     }
 
-    /** Show the running app version in the header subtitle so it's obvious in
-     *  the UI which build is installed (no more guessing from the APK name). */
-    private fun showVersion() {
-        val ver = try {
-            packageManager.getPackageInfo(packageName, 0).versionName
-        } catch (_: Throwable) {
-            null
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("settings_open", settingsBack.isEnabled)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun showSettings(show: Boolean) {
+        if (show) {
+            openWhenConnected = false
+        } else if (settingsBack.isEnabled) {
+            currentFocus?.clearFocus()
+            getSystemService(InputMethodManager::class.java)
+                ?.hideSoftInputFromWindow(binding.root.windowToken, 0)
         }
-        if (!ver.isNullOrBlank()) {
-            binding.subtitle.text = getString(R.string.subtitle_product) + "  ·  v" + ver
-        }
+        settingsBack.isEnabled = show
+        binding.homePanel.visibility = if (show) View.GONE else View.VISIBLE
+        binding.settingsPanel.visibility = if (show) View.VISIBLE else View.GONE
+        binding.pageTitle.setText(if (show) R.string.title_connection_settings else R.string.title_product)
+        binding.btnSettings.setText(if (show) R.string.action_back_home else R.string.action_settings)
+        binding.root.scrollTo(0, 0)
     }
 
     override fun onResume() {
         super.onResume()
         AppForeground.set(true)
-        uiTick.post(uptimeTick)
+        resumed = true
+        openIfReady()
     }
 
     override fun onPause() {
         super.onPause()
         AppForeground.set(false)
-        uiTick.removeCallbacks(uptimeTick)
+        resumed = false
     }
 
     // ---- primary + secondary actions ----
@@ -101,15 +89,32 @@ class DashboardActivity : AppCompatActivity() {
         binding.btnConnectOpen.setOnClickListener {
             val profile = ConfigStore.load()
             if (profile == null || !profile.isValid()) {
-                Snackbar.make(binding.root, R.string.toast_config_missing, Snackbar.LENGTH_LONG).show()
+                showSettings(true)
                 return@setOnClickListener
             }
+            if (currentStatus == TunnelStatus.CONNECTED) {
+                openWebView()
+                return@setOnClickListener
+            }
+            openWhenConnected = true
+            currentStatus = TunnelStatus.CONNECTING
+            renderStatus(TunnelStateSnapshot(currentStatus))
             startTunnelService()
             maybeRequestBatteryExemption()
-            openWebView(null)
         }
-        binding.btnOpenWeb.setOnClickListener { openWebView(null) }
-        binding.btnDisconnect.setOnClickListener { stopTunnelService() }
+        binding.btnSettings.setOnClickListener { showSettings(!settingsBack.isEnabled) }
+        binding.btnDisconnect.setOnClickListener {
+            openWhenConnected = false
+            stopTunnelService()
+        }
+    }
+
+    private fun bindOssSwitch() {
+        binding.switchOss.isSaveEnabled = false
+        binding.switchOss.isChecked = ConfigStore.ossEnabled.value
+        binding.switchOss.setOnCheckedChangeListener { _, enabled ->
+            ConfigStore.setOssEnabled(enabled)
+        }
     }
 
     // ---- config form (inline) ----
@@ -202,7 +207,9 @@ class DashboardActivity : AppCompatActivity() {
             Snackbar.make(binding.root, R.string.toast_config_missing, Snackbar.LENGTH_LONG).show()
             return
         }
+        val changed = profile != ConfigStore.load()
         ConfigStore.save(profile)
+        showSettings(false)
         Snackbar.make(binding.root, R.string.toast_saved, Snackbar.LENGTH_SHORT).show()
         // Reconnect with the new profile via a plain start: onStartCommand →
         // launchTunnel() already does an ATOMIC teardown+restart (restartMutex +
@@ -210,7 +217,13 @@ class DashboardActivity : AppCompatActivity() {
         // old stop()+postDelayed(start,400) raced a start onto a still-dying
         // instance (stopped=true) → zombie service that leaked resources and
         // never reconnected. Never call shutdown() for a mere profile change.
-        startTunnelService()
+        if (changed && currentStatus in activeStatuses) {
+            currentStatus = TunnelStatus.CONNECTING
+            renderStatus(TunnelStateSnapshot(currentStatus))
+            startTunnelService()
+        } else {
+            renderStatus(TunnelStateBus.state.value ?: TunnelStateSnapshot(currentStatus))
+        }
     }
 
     // ---- advanced (collapsed) config ----
@@ -226,15 +239,15 @@ class DashboardActivity : AppCompatActivity() {
         }
     }
 
-    private fun openWebView(path: String?) {
-        if (currentStatus != TunnelStatus.CONNECTED) {
-            Snackbar.make(binding.root, R.string.toast_not_connected, Snackbar.LENGTH_SHORT).show()
-            return
+    private fun openIfReady() {
+        if (resumed && openWhenConnected && currentStatus == TunnelStatus.CONNECTED) {
+            openWhenConnected = false
+            openWebView()
         }
-        val intent = Intent(this, WebViewActivity::class.java).apply {
-            if (path != null) putExtra(WebViewActivity.EXTRA_PATH, path)
-        }
-        startActivity(intent)
+    }
+
+    private fun openWebView() {
+        startActivity(Intent(this, WebViewActivity::class.java))
     }
 
     // ---- tunnel state ----
@@ -242,11 +255,8 @@ class DashboardActivity : AppCompatActivity() {
     private fun observeTunnelState() {
         TunnelStateBus.state.observe(this) { snap ->
             currentStatus = snap.status
-            when (snap.status) {
-                TunnelStatus.CONNECTED -> if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
-                else -> connectedAtMs = 0L
-            }
             renderStatus(snap)
+            openIfReady()
         }
     }
 
@@ -270,33 +280,18 @@ class DashboardActivity : AppCompatActivity() {
             DrawableCompat.setTint(bg, ContextCompat.getColor(this, bgColor))
             binding.statusText.background = bg
         }
-        binding.btnOpenWeb.isEnabled = snap.status == TunnelStatus.CONNECTED
-        updateStatusDetail(snap)
-    }
-
-    private fun updateStatusDetail(snap: TunnelStateSnapshot? = null) {
-        val profile = ConfigStore.load()
-        val parts = mutableListOf<String>()
-        if (profile != null) {
-            parts += "${profile.user}@${profile.host}:${profile.port} → :${profile.remotePort}"
-        }
-        if (currentStatus == TunnelStatus.CONNECTED && connectedAtMs > 0L) {
-            val secs = (System.currentTimeMillis() - connectedAtMs) / 1000
-            val uptime = when {
-                secs < 60 -> "${secs}s"
-                secs < 3600 -> "${secs / 60}m ${secs % 60}s"
-                else -> "${secs / 3600}h ${(secs % 3600) / 60}m"
-            }
-            parts += "运行 $uptime"
-        } else if (snap?.status == TunnelStatus.ERROR && snap.message.isNotBlank()) {
-            parts += snap.message.take(80)
-        }
-        if (parts.isEmpty()) {
-            binding.statusDetail.visibility = View.GONE
-        } else {
-            binding.statusDetail.text = parts.joinToString("  ·  ")
-            binding.statusDetail.visibility = View.VISIBLE
-        }
+        val connecting = snap.status == TunnelStatus.CONNECTING || snap.status == TunnelStatus.RECONNECTING
+        binding.btnConnectOpen.isEnabled = !connecting
+        binding.btnConnectOpen.setText(when {
+            ConfigStore.load()?.isValid() != true -> R.string.action_setup_connection
+            snap.status == TunnelStatus.CONNECTED -> R.string.action_open_web
+            snap.status == TunnelStatus.ERROR -> R.string.action_reconnect_open
+            else -> R.string.action_connect_open
+        })
+        binding.btnDisconnect.visibility = if (snap.status in activeStatuses) View.VISIBLE else View.GONE
+        binding.statusDetail.text = snap.message
+        binding.statusDetail.visibility =
+            if (snap.status == TunnelStatus.ERROR && snap.message.isNotBlank()) View.VISIBLE else View.GONE
     }
 
     // ---- service control ----
@@ -362,5 +357,6 @@ class DashboardActivity : AppCompatActivity() {
 
     private companion object {
         const val REQ_NOTIF_PERM = 7011
+        val activeStatuses = setOf(TunnelStatus.CONNECTED, TunnelStatus.CONNECTING, TunnelStatus.RECONNECTING)
     }
 }

@@ -10,6 +10,7 @@ disconnect.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import os
 from collections import OrderedDict
@@ -17,7 +18,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from csm.core.jsonl_lines import parse_complete_json_lines
-from csm.modules.agent.message_router import route_record
+from csm.modules.agent.message_router import TranscriptRouter
 
 log = logging.getLogger(__name__)
 
@@ -32,22 +33,25 @@ EventHandler = Callable[[dict], Awaitable[None]]
 # parse. Keyed by identity so a grown file (new size) misses and re-parses.
 _HISTORY_CACHE: OrderedDict[str, tuple[tuple[int, int], list[dict], int]] = OrderedDict()
 _HISTORY_CACHE_MAX = 8
+_ROUTER_CACHE: OrderedDict[str, tuple[int, TranscriptRouter]] = OrderedDict()
 
 
-def _parse_file_sync(path: Path, start: int = 0) -> tuple[list[dict], int]:
+def _parse_file_sync(path: Path, start: int = 0, router: TranscriptRouter | None = None,
+                     end: int | None = None) -> tuple[list[dict], int]:
     """Parse a JSONL transcript from byte `start` to the last complete line.
     Pure blocking I/O + CPU — always call via `asyncio.to_thread`. Returns
     (events, end_offset)."""
     try:
         with open(path, "rb") as f:
             f.seek(start)
-            buf = f.read()
+            buf = f.read() if end is None else f.read(max(0, end - start))
     except OSError:
         return [], start
     parsed = parse_complete_json_lines(buf, start)
     events: list[dict] = []
+    router = router or TranscriptRouter()
     for jl in parsed.lines:
-        events.extend(route_record(jl.obj))
+        events.extend(router.route(jl.obj))
     return events, parsed.last_complete_end
 
 
@@ -66,7 +70,12 @@ async def get_history(path: Path) -> tuple[list[dict], int]:
     if hit is not None and hit[0] == key:
         _HISTORY_CACHE.move_to_end(ck)
         return hit[1], hit[2]
-    events, end_offset = await asyncio.to_thread(_parse_file_sync, path, 0)
+    router = TranscriptRouter()
+    events, end_offset = await asyncio.to_thread(_parse_file_sync, path, 0, router)
+    _ROUTER_CACHE[ck] = (end_offset, copy.deepcopy(router))
+    _ROUTER_CACHE.move_to_end(ck)
+    while len(_ROUTER_CACHE) > _HISTORY_CACHE_MAX:
+        _ROUTER_CACHE.popitem(last=False)
     _HISTORY_CACHE[ck] = (key, events, end_offset)
     _HISTORY_CACHE.move_to_end(ck)
     while len(_HISTORY_CACHE) > _HISTORY_CACHE_MAX:
@@ -85,6 +94,7 @@ class JsonlFastTail:
         self._on_event = on_event
         self._poll = poll_interval_sec
         self._offset = 0
+        self._router = TranscriptRouter()
         self._task: asyncio.Task | None = None
         self._stop_evt = asyncio.Event()
         # Optional batch handler for the initial replay scan. If set, the events
@@ -118,6 +128,9 @@ class JsonlFastTail:
         """
         if self._task is not None:
             return
+        self._router = TranscriptRouter()
+        if replay_from_start:
+            self._offset = 0
         if not replay_from_start:
             if start_offset is not None:
                 self._offset = start_offset
@@ -126,6 +139,12 @@ class JsonlFastTail:
                     self._offset = self._path.stat().st_size
                 except OSError:
                     self._offset = 0
+        if self._offset:
+            cached = _ROUTER_CACHE.get(str(self._path))
+            if cached and cached[0] == self._offset:
+                self._router = copy.deepcopy(cached[1])
+            else:
+                await asyncio.to_thread(_parse_file_sync, self._path, 0, self._router, self._offset)
         if replay_from_start and on_replay is not None:
             self._on_replay = on_replay
             self._replaying = True
@@ -222,7 +241,7 @@ class JsonlFastTail:
         now called via `asyncio.to_thread` from `_scan_once`, so the loop stays
         responsive during a big replay. Returns `(events, new_offset)` or None
         when there's nothing new. Does NOT mutate state — the async caller owns
-        `self._offset` so there's no cross-thread write.
+        `self._offset`; routing state is owned by this worker until it returns.
         """
         try:
             st = os.stat(self._path)
@@ -232,6 +251,7 @@ class JsonlFastTail:
         # Truncation guard (file rotated / rewritten shorter).
         if st.st_size < offset:
             offset = 0
+            self._router = TranscriptRouter()
         if st.st_size == offset:
             return None
         try:
@@ -243,7 +263,7 @@ class JsonlFastTail:
         parsed = parse_complete_json_lines(buf, offset)
         events: list[dict] = []
         for jl in parsed.lines:
-            events.extend(route_record(jl.obj))
+            events.extend(self._router.route(jl.obj))
         return events, parsed.last_complete_end
 
     async def _scan_once(self) -> None:

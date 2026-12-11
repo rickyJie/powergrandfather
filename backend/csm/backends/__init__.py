@@ -74,30 +74,57 @@ def build_default_registry() -> AdapterRegistry:
         adapters.append(GeminiMockAdapter())
 
     adapters.extend(build_catalogue_adapters())
-    return AdapterRegistry(adapters)
+    return AdapterRegistry(adapters, catalogue_refresh=True)
 
 
 def build_catalogue_adapters() -> list[CLIAdapter]:
-    """`GenericPtyAdapter` for every session-only CLI actually installed here.
+    """`GenericPtyAdapter` for installed session-only CLIs.
 
-    Only INSTALLED entries are registered. The registry is "what you can
-    spawn"; listing a CLI you do not have would put a selectable option in the
-    New Session dialog that can only fail. Settings reads the catalogue file
-    directly instead, so uninstalled entries stay visible there — that is the
-    surface for "what else is out there", and it is a different question.
+    Uninstalled entries remain visible through `/api/session-clis`, but do not
+    clutter the runtime registry or first-run wizard.
 
     Launcher rows are skipped: a launcher decorates another adapter's argv and
     is not an adapter itself.
     """
     from csm.backends.catalogue import detect_all
+    from csm.backends.cursor_agent.adapter import CursorAgentAdapter
+    from csm.backends.dsh.adapter import DshAdapter
     from csm.backends.generic_pty.adapter import GenericPtyAdapter
+    from csm.backends.opencode.adapter import OpenCodeAdapter
+    from csm.backends.pi.adapter import PiAdapter
 
     out: list[CLIAdapter] = []
     for found in detect_all():
         if found.spec.is_launcher or not found.installed:
             continue
-        out.append(GenericPtyAdapter(found.spec, binary=found.path))
+        adapter_type = {
+            "opencode": OpenCodeAdapter,
+            "cursor-agent": CursorAgentAdapter,
+            "pi": PiAdapter,
+            # dsh assigns its own session id and ignores --session-id, so it
+            # needs the post-spawn discovery GenericPtyAdapter does not have.
+            "dsh": DshAdapter,
+        }.get(found.spec.id, GenericPtyAdapter)
+        out.append(adapter_type(found.spec, binary=found.path))
     return out
+
+
+def refresh_catalogue_adapters(registry: AdapterRegistry) -> list[str]:
+    """Register catalogue CLIs installed since the registry was built.
+
+    Detection and registration are synchronous with no await point, so two
+    requests on the application's event loop cannot interleave the duplicate
+    check and write. Existing adapter instances are never replaced.
+    """
+    if not registry.catalogue_refresh_enabled:
+        return []
+    added: list[str] = []
+    for adapter in build_catalogue_adapters():
+        if adapter.name in registry:
+            continue
+        registry.register(adapter)
+        added.append(adapter.name)
+    return added
 
 
 DEFAULT_AGENT_NAME = "claude"
@@ -116,6 +143,7 @@ __all__ = [
     "AdapterRegistry",
     "build_default_registry",
     "build_catalogue_adapters",
+    "refresh_catalogue_adapters",
     "DEFAULT_AGENT_NAME",
     # resolver
     "resolve_agent",

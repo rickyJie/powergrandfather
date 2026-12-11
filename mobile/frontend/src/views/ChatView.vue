@@ -4,11 +4,16 @@ import { useRoute, useRouter } from "vue-router";
 import { showToast, showConfirmDialog } from "vant";
 import MessageStream from "@/components/message-stream/MessageStream.vue";
 import MessageInput from "@/components/message-stream/MessageInput.vue";
+import AcpConversationPanel from "@/components/AcpConversationPanel.vue";
 import TuiSessionCard from "@/components/TuiSessionCard.vue";
 import ChoicePanel from "@/components/ChoicePanel.vue";
 import SessionChangesSheet from "@/components/SessionChangesSheet.vue";
 import FilePreviewOverlay from "@/components/FilePreviewOverlay.vue";
-import { sessionsApi, type SessionRow } from "@/api/sessions";
+import {
+  sessionsApi,
+  supportsStructuredMessages,
+  type SessionRow,
+} from "@/api/sessions";
 import { useSessionMessageSocket, type ChatWebSocket } from "@/api/ws";
 import { useChatStore } from "@/stores/chat";
 import { useSessionsStore } from "@/stores/sessions";
@@ -90,19 +95,66 @@ function beginHydrate() {
   hydrateTimer = window.setTimeout(stopHydrate, HYDRATE_CAP_MS);
 }
 
-// Mirrors the backend's _CHATTABLE_AGENTS. route_record() dispatches on
-// record shape and normalises claude JSONL and codex rollouts into the same
-// chat envelope, so both render here identically. Codex chat is narrower —
-// its rollout carries user messages and each turn's final reply, but no
-// tool-call progress — which is a content gap, not a rendering one.
-// Any other agent has no transcript we can parse: fall back to the terminal
-// card rather than sit on a socket that will never emit.
-const CHATTABLE_AGENTS = ["claude", "codex"];
 const agent = computed(() => session.value?.agent ?? "claude");
-const asChat = computed(
-  () => !!session.value && CHATTABLE_AGENTS.includes(agent.value),
-);
+const isAcp = computed(() => session.value?.runtime?.control === "acp");
+const nativeHistory = computed(() => !!session.value?.native_history);
+const asChat = computed(() => !isAcp.value && supportsStructuredMessages(session.value));
 const transcript = computed(() => chat.transcripts[sid.value] ?? []);
+
+// ---- subagents ----
+// Live state for the session's subagents, and the persistent chip that keeps a
+// long-running one visible after its card has scrolled away. A 78-minute p90
+// means the card you launched it from is long gone by the time you wonder
+// whether it is still going.
+const subagents = computed(() => chat.subagents[sid.value] ?? {});
+const runningAgents = computed(() =>
+  Object.values(subagents.value)
+    .filter((a) => a.status === "running")
+    // Oldest first: the one you are most likely waiting on.
+    .sort((a, b) => (a.started < b.started ? -1 : 1)),
+);
+// A finished agent's card carries its own outcome, so the chip is strictly
+// about what is still in flight and disappears the moment nothing is.
+const chipAgents = computed(() => runningAgents.value.slice(0, 2));
+const chipOverflow = computed(() =>
+  Math.max(0, runningAgents.value.length - chipAgents.value.length),
+);
+
+const agentClock = ref(Date.now());
+let agentTimer: ReturnType<typeof setInterval> | null = null;
+watch(
+  () => runningAgents.value.length > 0,
+  (any) => {
+    if (agentTimer !== null) {
+      clearInterval(agentTimer);
+      agentTimer = null;
+    }
+    if (!any) return;
+    agentClock.value = Date.now();
+    agentTimer = setInterval(() => (agentClock.value = Date.now()), 1000);
+  },
+  { immediate: true },
+);
+onBeforeUnmount(() => {
+  if (agentTimer !== null) clearInterval(agentTimer);
+});
+
+function chipElapsed(startedIso: string): string {
+  const started = Date.parse(startedIso);
+  if (!Number.isFinite(started)) return "";
+  const total = Math.max(0, Math.round((agentClock.value - started) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  return h > 0
+    ? `${h}h${String(m).padStart(2, "0")}m`
+    : `${m}:${String(sec).padStart(2, "0")}`;
+}
+
+function openSubagent(agentId: string) {
+  haptic();
+  router.push(`/s/${sid.value}/a/${agentId}`);
+}
 
 // The user's most recent sent message — offered in the composer for one-tap
 // edit-and-resend. Skips `injected` records for the same reason the jump rail
@@ -158,7 +210,11 @@ const isLive = computed(() =>
     session.value?.status ?? ""
   )
 );
-const statusLabel = computed(() => session.value?.status || "…");
+const statusLabel = computed(() => ({
+  starting: "Starting", running: "Running", idle: "Ready",
+  waiting_input: "Waiting for answer", waiting_auth: "Waiting for approval",
+  exited: "Exited", ended: "Ended", crashed: "Failed",
+}[session.value?.status ?? ""] || "…"));
 // A running session with a live current_tool answers "what is it doing?" at a
 // glance — the single most useful thing on a phone.
 const currentTool = computed(() => session.value?.current_tool || "");
@@ -168,28 +224,24 @@ const currentTool = computed(() => session.value?.current_tool || "");
 // / plan approval), surface tappable buttons that write the raw key sequence to
 // the PTY. Options come from the JSONL tool_use; the "manual" row is a hedge for
 // calibrating the picker's keystrokes (arrow vs number) against a live prompt.
-// Server-reported picker wins over the transcript-derived one. Both parse the
-// same tool input through the same builder, so they cannot disagree about what
-// a question means — but only the server copy exists while the question is
-// still unanswered. Claude normally writes the tool_use straight away; on
-// 2026-08-31 a session held the whole assistant turn back for 40 minutes and
-// this screen had a session it knew was blocked with no options to show.
+// Use transcript inference only for older servers without a picker snapshot.
 const pendingChoice = computed(() => {
   const fromServer = chat.serverChoice[sid.value];
-  // Drop the server copy once the transcript shows it answered. The hook that
-  // clears it only fires on the NEXT tool or at turn end, which can trail the
-  // tool_use_result by seconds; without this the panel lingers over a question
-  // that is already settled.
+  // Codex pending requests and the question cursor are authoritative server
+  // state, including explicit mobile answers; history is not an answer ledger.
+  if (session.value?.agent === "codex") return pendingChoiceFromServer(fromServer);
+  if (fromServer === undefined) return detectPendingChoice(transcript.value);
+  // A desktop answer can clear the server's picker before the transcript
+  // records its result. Never resurrect that picker from the old tool call.
+  if (fromServer === null) return null;
+  // The transcript can also record the answer before the hook clears the
+  // server's picker. Match its id without falling back to older questions.
   const settled =
-    fromServer?.tool_id &&
+    fromServer.tool_id &&
     transcript.value.some(
-      (e) => e.type === "tool_use_result" && e.tool_id === fromServer.tool_id
+      (e) => e.type === "tool_use_result" && e.tool_id === fromServer.tool_id && e.pending_resolved !== false
     );
-  if (!settled) {
-    const hooked = pendingChoiceFromServer(fromServer);
-    if (hooked) return hooked;
-  }
-  return detectPendingChoice(transcript.value);
+  return settled ? null : pendingChoiceFromServer(fromServer);
 });
 const choosing = ref(false);
 
@@ -211,11 +263,14 @@ const multiSel = ref<number[]>([]);
 watch(
   () => pendingChoice.value?.toolId,
   () => {
-    choiceStep.value = 0;
+    choiceStep.value = pendingChoice.value?.initialStep ?? 0;
     submitted.value = false;
     multiSel.value = [];
   }
 );
+watch(() => pendingChoice.value?.initialStep, (step) => {
+  if (pendingChoice.value?.kind === "codex" && step !== undefined) choiceStep.value = step;
+});
 // A fresh sub-question starts with nothing ticked.
 watch(choiceStep, () => {
   multiSel.value = [];
@@ -234,7 +289,7 @@ const choicePhase = computed<"answer" | "submit" | "submitting">(() => {
   if (choiceStep.value < pc.steps.length) return "answer";
   // Only a MULTI-question prompt has the trailing Submit screen; a single
   // question submits on the pick itself.
-  if (pc.steps.length > 1 && !submitted.value) return "submit";
+  if (pc.kind !== "codex" && pc.steps.length > 1 && !submitted.value) return "submit";
   return "submitting";
 });
 // "2 / 3" progress hint, blank for single-question prompts.
@@ -257,8 +312,31 @@ async function pickOption(opt: ChoiceOption) {
   choosing.value = true;
   haptic();
   try {
-    await sessionsApi.sendKeys(sid.value, opt.keys);
-    advanceStep();
+    const pc = pendingChoice.value;
+    if (pc?.kind === "codex") {
+      const requestSid = sid.value;
+      const response = await sessionsApi.answerChoice(requestSid, pc.toolId, choiceStep.value, opt.keys, true);
+      chat.serverChoice[requestSid] = response.pending_choice ?? null;
+    } else {
+      await sessionsApi.sendKeys(sid.value, opt.keys);
+      advanceStep();
+    }
+  } catch {
+    showToast({ message: "Send failed", type: "fail" });
+  } finally {
+    choosing.value = false;
+  }
+}
+
+async function answerFreeText(text: string) {
+  if (choosing.value) return;
+  choosing.value = true;
+  try {
+    const pc = pendingChoice.value;
+    if (!pc || pc.kind !== "codex") return;
+    const requestSid = sid.value;
+    const response = await sessionsApi.answerChoice(requestSid, pc.toolId, choiceStep.value, text, false);
+    chat.serverChoice[requestSid] = response.pending_choice ?? null;
   } catch {
     showToast({ message: "Send failed", type: "fail" });
   } finally {
@@ -330,6 +408,9 @@ const canResume = computed(() => {
   // boot() already redirects off a superseded row, but don't offer Resume on
   // one if we somehow land here — the live head is the resumable row.
   if (s.superseded_by) return false;
+  if (s.runtime?.control === "acp") {
+    return !!s.external_session_id && s.runtime.features.includes("resume");
+  }
   // Resumability is per-adapter, and `jsonl_present` answers it for claude
   // ONLY — the backend hardcodes it to false for every other agent because it
   // literally means "the claude JSONL is still on disk". Testing it
@@ -502,6 +583,10 @@ function manualReconnect() {
 }
 
 function onSend(text: string, done: (ok: boolean) => void) {
+  // Optimistic bubble goes up for EVERY chattable surface — including
+  // native-history (opencode) sessions, whose history WS echoes the user
+  // message from OpenCode's own store ~1.5s after the PTY submit; the patch
+  // branch in chat.ts preserves the bubble until that echo lands.
   // The optimistic bubble goes up instantly, so unlock + clear the composer
   // RIGHT AWAY — do NOT hold the input hostage to the POST round-trip (over a
   // slow tunnel that lock felt like "huge send latency" even though the message
@@ -583,7 +668,7 @@ async function doResume() {
   if (resuming.value) return;
   resuming.value = true;
   try {
-    const fresh = await sessionsApi.resume(sid.value);
+    const fresh = await sessionsApi.resume(sid.value, isAcp.value);
     sessionsStore.upsertOne(fresh);
     showToast({ message: "Resumed", type: "success" });
     router.push(`/s/${fresh.id}`);
@@ -750,7 +835,8 @@ async function boot() {
   const canAttachEarly =
     !!seeded &&
     !seeded.superseded_by &&
-    CHATTABLE_AGENTS.includes(seeded.agent ?? seeded.backend ?? "claude");
+    seeded.runtime?.control !== "acp" &&
+    supportsStructuredMessages(seeded);
   if (canAttachEarly) {
     beginHydrate();
     attachSocket();
@@ -767,6 +853,11 @@ async function boot() {
       router.replace(`/s/${head}`); // re-triggers boot() on the live head
       return;
     }
+  }
+  if (isAcp.value) {
+    teardownSocket();
+    stopHydrate();
+    return;
   }
   // Reconcile the early attach against what the server actually said: open one
   // if the cache couldn't (cold deep link), close one the fresh row disowns
@@ -810,14 +901,13 @@ watch(
       </button>
       <div class="title-block" @click="session && openRename()">
         <div class="title-line">
-          <span class="dot" :class="{ live: isLive }" v-if="session" />
+          <span class="dot" :class="session.status" v-if="session" />
           <span class="title-text" :title="fullSessionTitle">
             {{ visibleSessionTitle }}
           </span>
         </div>
         <div v-if="currentTool" class="subline mono">{{ currentTool }}</div>
-        <div v-else-if="session?.cwd" class="subline mono">{{ session.cwd }}</div>
-        <div v-else-if="session" class="subline">{{ statusLabel }}</div>
+        <div v-if="session" class="subline">{{ statusLabel }}<span v-if="session.cwd" class="mono"> · {{ session.cwd }}</span></div>
         <!-- Cold deep link: no cached row to seed from, so say we're fetching
              it rather than leaving the sid sitting there looking inert. -->
         <div v-else-if="loadingMeta" class="subline">Loading session…</div>
@@ -841,12 +931,17 @@ watch(
       </van-empty>
     </div>
 
+    <template v-else-if="session && isAcp">
+      <AcpConversationPanel :key="sid" :sid="sid" :status="session.status"
+        :features="session.runtime?.features ?? []" />
+    </template>
+
     <!-- agent with no parseable transcript: terminal card instead of chat -->
     <template v-else-if="!loadingMeta && session && !asChat">
       <TuiSessionCard :session-id="sid" :adapter="agent" :cwd="session.cwd" />
     </template>
 
-    <!-- chat (claude / codex) -->
+    <!-- feature-negotiated structured chat -->
     <template v-else-if="asChat">
       <div v-if="permanentClose" class="banner banner-danger">
         Disconnected —
@@ -864,27 +959,55 @@ watch(
 
       <MessageStream
         :events="transcript"
+        :status="session?.status"
+        :session-key="sid"
         :loading="loadingMeta || hydrating"
         :can-load-older="canLoadOlder"
         :loading-older="loadingOlder"
         :nodes="railNodes"
         :offset="railOffset"
         :total="railTotal"
+        :subagents="subagents"
         class="stream"
         @load-older="onLoadOlder"
         @load-until="onLoadUntil"
         @preview-file="openFilePreview"
+        @open-subagent="openSubagent"
       />
+
+      <!-- Long-running subagents, after their card has scrolled away. Sits in
+           the same slot as the picker because both are "something above the
+           composer wants you"; they never coexist for long, and a picker
+           outranks a status line when they do. -->
+      <div v-if="!pendingChoice && chipAgents.length" class="agent-chips">
+        <button
+          v-for="a in chipAgents"
+          :key="a.agent_id"
+          type="button"
+          class="agent-chip"
+          @click="openSubagent(a.agent_id)"
+        >
+          <span class="chip-spin">◐</span>
+          <span class="chip-name">{{ a.tool || "思考中" }}</span>
+          <span v-if="a.tool_arg" class="chip-arg" dir="rtl">{{ a.tool_arg }}</span>
+          <span class="chip-time">{{ chipElapsed(a.started) }}</span>
+          <span class="chip-go">›</span>
+        </button>
+        <div v-if="chipOverflow" class="chip-more">
+          还有 {{ chipOverflow }} 个 agent 在跑
+        </div>
+      </div>
 
       <!-- interactive choice panel: tappable options for an in-terminal picker -->
       <ChoicePanel
-        v-if="pendingChoice"
+        v-if="pendingChoice && !nativeHistory"
         :step="currentStep"
         :phase="choicePhase"
         :progress="choiceProgress"
         :selected="multiSel"
         :disabled="choosing"
         @pick="pickOption"
+        @answer-text="answerFreeText"
         @toggle="toggleMulti"
         @confirm-multi="confirmMulti"
         @submit="submitAnswers"
@@ -892,6 +1015,7 @@ watch(
       />
 
       <MessageInput
+        v-if="!nativeHistory || isLive"
         ref="composerRef"
         :interrupting="interrupting"
         :last-user-text="lastUserText"
@@ -900,6 +1024,7 @@ watch(
         @send="onSend"
         @interrupt="onInterrupt"
       />
+      <div v-else class="native-history-note">会话已结束 · 只读查看，桌面 Resume 后可继续</div>
     </template>
 
     <div v-else class="empty"><van-loading /></div>
@@ -931,11 +1056,24 @@ watch(
       :line="previewLine"
       v-model:show="previewOpen"
     />
+    <!-- Child route: a subagent's own transcript, full screen. Rendered here
+         (rather than as a sibling route) so this view stays mounted and its
+         scroll position survives the round trip. -->
+    <router-view />
+
     <SessionChangesSheet v-if="sid" :sid="sid" v-model:show="changesOpen" />
   </div>
 </template>
 
 <style scoped>
+.native-history-note {
+  flex: none;
+  padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  color: var(--ink-mute);
+  font-size: 12px;
+  text-align: center;
+  border-top: 1px solid var(--outline-soft);
+}
 .chat-view {
   display: flex;
   flex-direction: column;
@@ -1003,11 +1141,13 @@ watch(
   border-radius: 50%;
   background: var(--text-faint);
 }
-.dot.live {
+.dot.running, .dot.starting {
   background: var(--success);
   box-shadow: 0 0 0 0 rgba(74, 138, 94, 0.5);
   animation: pulse 1.8s infinite;
 }
+.dot.idle { background: var(--success, #6a9a4a); }
+.dot.waiting_input, .dot.waiting_auth { background: var(--warning, #c99030); }
 @keyframes pulse {
   0% {
     box-shadow: 0 0 0 0 rgba(74, 138, 94, 0.45);
@@ -1050,5 +1190,74 @@ watch(
 }
 .rename-field {
   margin: 12px 0;
+}
+/* ---- running-subagent chips ---- */
+.agent-chips {
+  border-top: 1px solid var(--outline-soft);
+  background: var(--surface-1);
+}
+.agent-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 14px;
+  background: transparent;
+  border: none;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text-soft);
+  cursor: pointer;
+  min-width: 0;
+}
+.agent-chip:active {
+  background: var(--surface-2);
+}
+.chip-spin {
+  display: inline-block;
+  animation: chipspin 1.6s linear infinite;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+@keyframes chipspin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chip-spin {
+    animation: none;
+  }
+}
+.chip-name {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  flex-shrink: 0;
+  color: var(--text);
+}
+.chip-arg {
+  font-family: var(--font-mono);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: left;
+  color: var(--text-faint);
+}
+.chip-time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.chip-go {
+  flex-shrink: 0;
+  color: var(--text-faint);
+}
+.chip-more {
+  padding: 0 14px 8px;
+  font-size: 11.5px;
+  color: var(--text-faint);
 }
 </style>

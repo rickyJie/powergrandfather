@@ -6,6 +6,8 @@ into a shape the frontend can consume without adapter-name branching.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 from csm.backends.base import (
     CheckboxFlag,
@@ -130,7 +132,8 @@ def test_codex_default_argv_includes_dangerous_flag():
     argv = CodexAdapter().default_argv()
     assert "codex" in argv
     assert "--dangerously-bypass-approvals-and-sandbox" in argv
-    assert 'model_reasoning_effort="xhigh"' in argv
+    assert "--model" not in argv
+    assert "model_reasoning_effort" not in argv
 
 
 def test_codex_has_color_and_icon():
@@ -139,12 +142,18 @@ def test_codex_has_color_and_icon():
     assert len(a.icon) == 1
 
 
-def test_codex_flags_schema_explains_fixed_permissions_and_has_model_select():
+def test_codex_flags_schema_explains_fixed_permissions_and_has_model_select(monkeypatch, tmp_path):
     """The UI must not expose a checkbox that cannot remove a base argv flag.
 
     The enforced permission bypass is therefore an `info` block, not a
     toggle: `build_codex_argv` re-injects it, so a checkbox would lie.
     """
+    monkeypatch.setenv("CSM_CODEX_HOME", str(tmp_path))
+    (tmp_path / "models_cache.json").write_text(json.dumps({"models": [
+        {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1-Sol", "visibility": "list"},
+        {"slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "visibility": "list"},
+        {"slug": "internal-model", "display_name": "Internal", "visibility": "hide"},
+    ]}))
     schema = CodexAdapter().flags_schema()
     kinds = [f.kind for f in schema]
     assert "select" in kinds
@@ -161,11 +170,52 @@ def test_codex_flags_schema_explains_fixed_permissions_and_has_model_select():
     assert select.argv_flag == "--model"
     values = [c.value for c in select.choices]
     assert "" in values                  # default (config.toml)
-    assert "gpt-5-codex" in values       # named default
-    assert any("gpt-4" in v for v in values)
+    assert values == ["", "gpt-6.1-sol", "gpt-6-astra"]
+    assert select.choices[1].label == "GPT-6.1-Sol"
 
     info_text = " ".join(f.text for f in schema if f.kind == "info")
     assert "approval bypass" in info_text.lower()
+
+
+def test_codex_model_select_uses_config_default_when_cache_is_unavailable(monkeypatch, tmp_path):
+    monkeypatch.setenv("CSM_CODEX_HOME", str(tmp_path))
+    model = next(f for f in CodexAdapter().flags_schema() if getattr(f, "name", None) == "model")
+    assert [choice.value for choice in model.choices] == [""]
+
+
+def test_codex_model_choices_follow_config_and_cache_changes(monkeypatch, tmp_path):
+    monkeypatch.setenv("CSM_CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('model = "custom-model"\nmodel_reasoning_effort = "medium"\n')
+    cache = tmp_path / "models_cache.json"
+    cache.write_text(json.dumps({"models": [
+        {"slug": "available-model", "display_name": "Available", "visibility": "list"},
+    ]}))
+    adapter = CodexAdapter()
+    choices = adapter._model_choices()
+    assert [choice.value for choice in choices] == ["", "available-model", "custom-model"]
+    assert "custom-model / medium" in choices[0].label
+    cache.write_text(json.dumps({"models": [
+        {"slug": "new-model", "visibility": "list"},
+    ]}))
+    assert [choice.value for choice in adapter._model_choices()] == ["", "new-model", "custom-model"]
+
+
+def test_codex_model_choices_handle_invalid_config_and_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("CSM_CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('invalid = [')
+    (tmp_path / "models_cache.json").write_text('{')
+    assert [choice.value for choice in CodexAdapter()._model_choices()] == [""]
+
+
+def test_codex_default_label_follows_selected_config_profile(monkeypatch, tmp_path):
+    monkeypatch.setenv("CSM_CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text(
+        'model = "base-model"\nprofile = "daily"\n'
+        '[profiles.daily]\nmodel = "daily-model"\nmodel_reasoning_effort = "low"\n'
+    )
+    choices = CodexAdapter()._model_choices()
+    assert "daily-model / low" in choices[0].label
+    assert [choice.value for choice in choices] == ["", "daily-model"]
 
 
 def test_codex_trust_checkbox_actually_changes_behaviour():

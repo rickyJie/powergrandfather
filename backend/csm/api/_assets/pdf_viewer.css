@@ -1,0 +1,172 @@
+/* PDF viewer — layout for _assets/pdf_viewer.js. Spliced into the preview
+   shell's extra-CSS slot, so the shell's palette variables are in scope. */
+
+/* Fill the viewport under the sticky header instead of flowing in the
+   document: the page list scrolls on its own so the toolbar stays put, and
+   so pdf.js has a stable scroll root for its IntersectionObserver. */
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  display: flex;
+  flex-direction: column;
+}
+.body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0;
+  max-width: none;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pdf-root {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pdf-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  flex: 0 0 auto;
+}
+.pdf-tools .filename {
+  font-size: 12px;
+  color: var(--text-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pdf-tools .spacer {
+  flex: 1 1 auto;
+}
+.pdf-tools button,
+.pdf-tools a.tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 4px 9px;
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: none;
+}
+.pdf-tools button:hover,
+.pdf-tools a.tool:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+#pdf-page-label,
+#pdf-zoom-label {
+  font-size: 12px;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  min-width: 4.5em;
+  text-align: center;
+}
+
+/* `display: block` with auto margins on the pages, NOT a centred flex column.
+   A flex item wider than its container — which is every page once you zoom in
+   — is centred by pushing it equally past both edges, and the overflow to the
+   LEFT of a scroll container cannot be scrolled to. The left third of a
+   zoomed page was simply unreachable. Block layout over-constrains the auto
+   margins to zero instead, so a wide page starts at the left edge and
+   overflows right, where the scrollbar can reach it. */
+.pdf-pages {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  background: var(--bg-subtle);
+  -webkit-overflow-scrolling: touch;
+}
+
+.pdf-page {
+  position: relative;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+  margin: 0 auto 12px;
+}
+.pdf-page:last-child {
+  margin-bottom: 0;
+}
+.pdf-canvas {
+  display: block;
+}
+
+.pdf-status {
+  padding: 16px;
+  text-align: center;
+  color: var(--text-soft);
+  font-size: 13px;
+}
+.pdf-status.is-error {
+  color: var(--danger, #c0392b);
+}
+
+/* pdf.js text layer: transparent text positioned over the canvas so it can be
+   selected and found with the browser's own search. The span geometry comes
+   from `--scale-factor`, which pdf_viewer.js sets on each .pdf-page. */
+.textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  opacity: 1;
+  line-height: 1;
+  text-align: initial;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 1;
+}
+.textLayer span,
+.textLayer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0 0;
+}
+.textLayer ::selection {
+  background: rgba(0, 100, 255, 0.28);
+}
+.textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: -1;
+  cursor: default;
+  user-select: none;
+}
+
+/* Touch: the controls are the only way to zoom, because pinch scales the
+   TOP-level page and this document is inside the preview iframe. That makes
+   their hit area functional, not cosmetic. */
+@media (pointer: coarse) {
+  .pdf-tools {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .pdf-tools button,
+  .pdf-tools a.tool {
+    padding: 9px 13px;
+    font-size: 13px;
+  }
+  .pdf-pages {
+    padding: 8px 4px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+  .pdf-page {
+    margin-bottom: 8px;
+  }
+}

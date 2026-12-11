@@ -2,6 +2,7 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from "vue";
 import type {
   SessionNode,
+  SubagentState,
   TranscriptEvent,
   ToolUseStartEvent,
   ToolUseResultEvent,
@@ -16,10 +17,12 @@ import {
   slotFraction,
   RAIL_WINDOW,
 } from "@/lib/rail";
+import { rememberScroll, recallScroll, type ScrollAnchor } from "@/lib/scrollMemory";
 import { haptic } from "@/stores/ui";
 
 interface Props {
   events: TranscriptEvent[];
+  status?: string;
   loading?: boolean;
   /** When true, always auto-scroll to bottom on new events (overrides pin). */
   forcePin?: boolean;
@@ -38,6 +41,22 @@ interface Props {
   offset?: number;
   /** Server-side event count — the denominator for rail positions. */
   total?: number;
+  /**
+   * Live state of this session's subagents, keyed by agent id. Only an ASYNC
+   * agent needs it: its result reached the transcript at launch and says
+   * nothing afterwards. A sync agent's result is filed at completion and
+   * already carries its duration and step count.
+   */
+  subagents?: Record<string, SubagentState>;
+  /**
+   * Which conversation these events belong to.
+   *
+   * This component is NOT remounted on a session switch — the parent keeps it
+   * alive and swaps `events` — so without an identity it cannot tell "twelve
+   * more messages arrived" from "you are now reading something else". It is
+   * the key the reading position is remembered under; empty disables that.
+   */
+  sessionKey?: string;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -48,6 +67,8 @@ const props = withDefaults(defineProps<Props>(), {
   nodes: () => [],
   offset: 0,
   total: 0,
+  subagents: () => ({}),
+  sessionKey: "",
 });
 
 const emit = defineEmits<{
@@ -56,6 +77,8 @@ const emit = defineEmits<{
   (e: "loadUntil", index: number): void;
   /** Open a local file link without leaving the mobile chat. */
   (e: "previewFile", target: { path: string; line: number | null }): void;
+  /** Open a subagent's own transcript full-screen. */
+  (e: "openSubagent", agentId: string): void;
 }>();
 
 const scrollEl = ref<HTMLElement | null>(null);
@@ -67,6 +90,7 @@ const showJumpButton = computed(() => userScrolledUp.value && !props.forcePin);
 // "Thinking…" while the newest event is a user turn / an in-flight tool call
 // (i.e. we're waiting for the assistant to respond).
 const isThinking = computed(() => {
+  if (props.status !== undefined) return props.status === "running" || props.status === "starting";
   const last = props.events[props.events.length - 1];
   return !!last && (last.type === "user_message" || last.type === "tool_use_start");
 });
@@ -93,7 +117,34 @@ type ToolRow = {
   toolId: string;
   input: unknown;
   ts?: string;
-  result: { ok: boolean; preview: string } | null;
+  result: { ok: boolean | null; preview: string } | null;
+  /** Set only when this card launched a subagent — see `subagentFor`. */
+  subagent?: SubagentInfo;
+};
+/**
+ * Everything the card needs to stop lying about a subagent.
+ *
+ * `state` is never derived from `result.ok`: all 124 sync agent results in the
+ * corpus carry is_error=false, including one that failed outright, and an async
+ * result is filed at LAUNCH so its "success" describes the spawn. The order of
+ * preference below is the same one the backend module documents — the
+ * completion note first because it is exact, then the sync result's own stats,
+ * then the live probe.
+ */
+type SubagentInfo = {
+  agentId: string;
+  label: string;
+  desc: string;
+  async: boolean;
+  state: "running" | "done" | "failed";
+  /** killed / stopped / failed — shown verbatim, never flattened to "error". */
+  statusWord?: string;
+  tool?: string;
+  toolArg?: string;
+  startedIso?: string;
+  durationMs?: number;
+  records?: number;
+  steps?: number;
 };
 type Row = BubbleRow | ToolRow;
 
@@ -114,11 +165,84 @@ function stableKey(e: object): string {
   return k;
 }
 
+/** ms between two transcript timestamps, or undefined if either is unusable. */
+function spanMs(from?: string, to?: string): number | undefined {
+  if (!from || !to) return undefined;
+  const a = Date.parse(from);
+  const b = Date.parse(to);
+  return Number.isFinite(a) && Number.isFinite(b) && b >= a ? b - a : undefined;
+}
+
+function subagentFor(
+  start: ToolUseStartEvent,
+  result: ToolUseResultEvent | null,
+  note: { task_status?: string } | undefined,
+  live: SubagentState | undefined
+): SubagentInfo | undefined {
+  const agentId = result?.agent_id;
+  if (!agentId) return undefined;
+  const input = (start.input ?? {}) as Record<string, unknown>;
+  // The type is on whichever side of the pair carries it: a sync result has
+  // `agentType`, an async one does not and the tool_use input has
+  // `subagent_type`. Neither shape has both.
+  const label =
+    result?.agent_type ??
+    (typeof input.subagent_type === "string" ? input.subagent_type : "") ??
+    "";
+  const desc =
+    result?.agent_desc ??
+    (typeof input.description === "string" ? input.description : "") ??
+    "";
+
+  let state: SubagentInfo["state"] = "running";
+  let statusWord: string | undefined;
+  let durationMs: number | undefined;
+
+  if (note?.task_status) {
+    // Exact, and the only signal for 123 of 204 async launches.
+    const ok = note.task_status === "completed";
+    state = ok ? "done" : "failed";
+    if (!ok) statusWord = note.task_status;
+  } else if (typeof result?.agent_duration_ms === "number") {
+    // A sync result exists only because the agent finished.
+    state = "done";
+    durationMs = result.agent_duration_ms;
+  } else if (live?.status === "ended") {
+    state = "done";
+  }
+
+  if (durationMs === undefined && live) {
+    durationMs = spanMs(live.started, live.updated);
+  }
+
+  return {
+    agentId,
+    label,
+    desc,
+    async: result?.agent_async ?? false,
+    state,
+    statusWord,
+    // Only meaningful while it is working; a stale "current tool" on a finished
+    // card reads as though it were still in that call.
+    tool: state === "running" ? live?.tool : undefined,
+    toolArg: state === "running" ? live?.tool_arg : undefined,
+    startedIso: live?.started,
+    durationMs,
+    records: live?.records,
+    steps: result?.agent_tool_count ?? live?.tools,
+  };
+}
+
 const rows = computed<Row[]>(() => {
   const resultsByToolId = new Map<string, ToolUseResultEvent>();
+  // A task-notification names the tool_use it answers. For an async subagent
+  // that is the ONLY record in this transcript saying it stopped.
+  const notesByToolId = new Map<string, { task_status?: string }>();
   for (const e of props.events) {
     if (e.type === "tool_use_result") {
       resultsByToolId.set(e.tool_id, e);
+    } else if (e.type === "system_note" && e.tool_id) {
+      notesByToolId.set(e.tool_id, { task_status: e.task_status });
     }
   }
 
@@ -128,6 +252,12 @@ const rows = computed<Row[]>(() => {
     if (e.type === "tool_use_result") continue;
     if (e.type === "tool_use_start") {
       const r = resultsByToolId.get(e.tool_id) ?? null;
+      const sub = subagentFor(
+        e,
+        r,
+        notesByToolId.get(e.tool_id),
+        r?.agent_id ? props.subagents[r.agent_id] : undefined
+      );
       out.push({
         key: `tool-${e.tool_id}`,
         kind: "tool",
@@ -135,7 +265,12 @@ const rows = computed<Row[]>(() => {
         toolId: e.tool_id,
         input: e.input,
         ts: e.ts,
-        result: r ? { ok: r.ok, preview: r.preview } : null,
+        // An async agent's "result" is the launch receipt — internal metadata
+        // that opens by telling you not to quote it. Showing it as the outcome
+        // is worse than showing nothing, because it reads like one.
+        result:
+          r && !(sub && sub.async) ? { ok: r.ok, preview: r.preview } : null,
+        subagent: sub,
       });
     } else if (e.type === "user_message") {
       // `injected` = filed under role "user" by the CLI, not typed by the user
@@ -559,11 +694,176 @@ function scrollToBottom(smooth = true) {
   newCount.value = 0;
 }
 
+/** The ↓-new button. Deliberate, so it also gives up a remembered position —
+ *  unlike the reflow-driven `scrollToBottom` calls, which must not. */
+function onJumpToBottom() {
+  restoreAnchor = null;
+  scrollToBottom();
+}
+
 function nearBottom(): boolean {
   const el = scrollEl.value;
   if (!el) return true;
   return el.scrollHeight - el.scrollTop - el.clientHeight < 60;
 }
+
+// ---- remembered reading position -----------------------------------------
+// See lib/scrollMemory.ts for why the anchor is a message and not a scrollTop.
+//
+// How long we keep correcting the landing AFTER it first lands. The same
+// problem the jump rail has, one order of magnitude worse: a whole
+// transcript's markdown and code highlighting resolve after the first paint,
+// so the content ABOVE the anchor keeps changing height for a beat and one
+// align lands short.
+//
+// Measured from the first successful align and NOT from the switch, which is
+// the version that shipped and did nothing. A switch does not deliver the new
+// transcript — the socket is torn down, reconnected, and the history frame
+// comes back over the tunnel — so on anything but an already-resident session
+// the window had expired before there was a single row to anchor to. Pending
+// costs one querySelector per frame that changes the content; expiring early
+// costs the whole feature.
+const RESTORE_SETTLE_MS = 1500;
+/**
+ * How many pages of older history a restore may ask for.
+ *
+ * The server ships the last 400 events on connect, and a switch tears the
+ * socket down — so read past that mark and the message you were on is simply
+ * not in what comes back. This was the whole failure: the position was
+ * remembered correctly, the row to put it against did not exist. Measured on a
+ * real transcript, parked at scrollTop 1086 in a paged-back view, returning
+ * landed at 9393 (the bottom) with 316 rows down to 210.
+ *
+ * Bounded because each page is a round trip over the tunnel, and an anchor
+ * that no longer exists at all — a compaction, a purge — must not walk the
+ * whole transcript looking for it. It also stops the moment the server says
+ * there is nothing older.
+ */
+const RESTORE_MAX_PAGES = 8;
+let restoreAnchor: ScrollAnchor | null = null;
+let restoreLandedAt = 0;
+let restorePagesLeft = 0;
+
+/** Where the reader is, as the message under the top edge. */
+function captureAnchor(): ScrollAnchor | null {
+  const scroller = scrollEl.value;
+  const content = contentEl.value;
+  if (!scroller || !content) return null;
+  if (nearBottom()) return { ts: null, delta: 0 };
+  const top = scroller.getBoundingClientRect().top;
+  // `[data-mts]` only: a row without a timestamp cannot be found again, so it
+  // is not an anchor — the next one down is.
+  const rowEls = content.querySelectorAll<HTMLElement>("[data-mts]");
+  for (const el of rowEls) {
+    const rect = el.getBoundingClientRect();
+    // The first row whose bottom is still on screen is the one being read.
+    // Its top is usually ABOVE the edge (you are mid-message), so `delta` is
+    // negative — that is the part worth keeping, or you land re-reading.
+    if (rect.bottom > top) {
+      const ts = el.dataset.mts;
+      if (ts) return { ts, delta: rect.top - top };
+    }
+  }
+  return null;
+}
+
+function alignToAnchor(el: HTMLElement, delta: number) {
+  const scroller = scrollEl.value;
+  if (!scroller) return;
+  const off = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - delta;
+  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const target = Math.max(0, Math.min(scroller.scrollTop + off, max));
+  // `behavior: "auto"`, explicitly. `.stream` sets `scroll-behavior: smooth`,
+  // and that applies to a plain `scrollTop =` too — so the correction would
+  // animate, and every re-measure during the animation would read a position
+  // that is still moving and correct against it. jsdom has no scrollTo.
+  if (typeof scroller.scrollTo === "function") {
+    scroller.scrollTo({ top: target, behavior: "auto" });
+  } else {
+    scroller.scrollTop = target;
+  }
+}
+
+/** Put the reader back. Returns true once there was something to put back to. */
+function tryRestoreScroll(): boolean {
+  const anchor = restoreAnchor;
+  if (!anchor) return false;
+  if (restoreLandedAt && performance.now() - restoreLandedAt > RESTORE_SETTLE_MS) {
+    restoreAnchor = null;
+    return false;
+  }
+  if (anchor.ts === null) {
+    // Left at the bottom: stay pinned and keep following, which is what the
+    // default behaviour already does. Nothing to correct afterwards.
+    userScrolledUp.value = false;
+    newCount.value = 0;
+    restoreAnchor = null;
+    scrollToBottom(false);
+    return true;
+  }
+  const el = contentEl.value?.querySelector<HTMLElement>(
+    `[data-mts=${JSON.stringify(anchor.ts)}]`,
+  );
+  if (!el) {
+    // Not in the window. Either the transcript hasn't arrived yet — keep
+    // waiting, the caller pins to the bottom meanwhile — or the place you were
+    // reading is older than the 400-event tail a reconnect ships, in which
+    // case it only exists if we ask for it. Same request the jump rail makes
+    // for a dot it cannot reach.
+    if (props.canLoadOlder && !props.loadingOlder && restorePagesLeft > 0) {
+      restorePagesLeft -= 1;
+      emit("loadOlder");
+    }
+    return false;
+  }
+  // Say so explicitly: everything downstream reads this as "do not yank me to
+  // the newest message", including the ResizeObserver that fires as the
+  // highlighting lands.
+  userScrolledUp.value = true;
+  newCount.value = 0;
+  if (!restoreLandedAt) restoreLandedAt = performance.now();
+  alignToAnchor(el, anchor.delta);
+  updateActiveNode();
+  return true;
+}
+
+// A switch, not new messages. `props.events` has already been replaced by the
+// time this runs, but the DOM has not — a `pre`-flush watcher still measures
+// the session being LEFT, which is the only moment its position exists.
+watch(
+  () => props.sessionKey,
+  (next, prev) => {
+    if (prev) {
+      const anchor = captureAnchor();
+      if (anchor) rememberScroll(prev, anchor);
+    }
+    cancelPendingJump();
+    awaitingNode.value = null;
+    restoreAnchor = next ? recallScroll(next) : null;
+    restoreLandedAt = 0;
+    restorePagesLeft = RESTORE_MAX_PAGES;
+    // A switch is not a prepend, and the heuristic below cannot tell: it asks
+    // whether the FIRST row changed while the count grew, which is exactly
+    // what opening a longer session looks like. It would then "anchor" the
+    // viewport by the height difference between two unrelated transcripts and
+    // `return` — before the restore, which is why the restore never ran for
+    // anything but a session with fewer messages than the one you left.
+    prevFirstKey = null;
+    // A fresh session starts at its newest message; the anchor, if any, moves
+    // it from there. Carrying the previous session's scrolled-up state over is
+    // how an unread session opened showing "12 new" instead of the messages.
+    userScrolledUp.value = false;
+    newCount.value = 0;
+    // Land here rather than waiting for the events watcher below: that one
+    // fires on a CHANGE of `events.length`, and two sessions can perfectly
+    // well have the same number of events — in which case nothing at all
+    // would move, restore or pin.
+    nextTick(() => {
+      if (!tryRestoreScroll()) scrollToBottom(false);
+      updateActiveNode();
+    });
+  },
+);
 
 // `scroll` events fire for BOTH user gestures and reflow (async markdown/Shiki
 // growth keeps scrollTop fixed while scrollHeight jumps, which looks like a
@@ -583,6 +883,9 @@ function onUserScroll() {
   // highlight back to the geometric rule.
   const wasPinned = pendingJumpG !== null;
   cancelPendingJump();
+  // Same rule for the restored position: once you have moved yourself, no
+  // later reflow may move you back.
+  restoreAnchor = null;
   followSuppressed = false;
   if (wasPinned) updateActiveNode();
   if (!nearBottom()) userScrolledUp.value = true;
@@ -602,6 +905,13 @@ watch(
     await nextTick();
     const firstKeyNow = rows.value[0]?.key ?? null;
     prevFirstKey = firstKeyNow;
+    // Before the prepend anchor, not after it. A restore in progress is
+    // PAGING BACK on purpose — it asked for this history precisely to find
+    // the message it wants — so "keep the same content under the user's eyes"
+    // is the wrong instinct and, worse, `return`s before the restore runs. A
+    // switch also delivers the new session's transcript through this same
+    // watcher, so this is where a remembered position lands at all.
+    if (tryRestoreScroll()) return;
     const prepended =
       firstKeyBefore !== null && firstKeyNow !== firstKeyBefore && n > (o ?? 0);
     if (prepended && el) {
@@ -631,8 +941,13 @@ onMounted(() => {
   // without a highlight-then-repaint flash.
   preloadHighlighter();
   prevFirstKey = rows.value[0]?.key ?? null;
+  // A remounted stream (returning from a subagent screen, a re-entered route)
+  // is a switch too — the watcher above never fires for the initial value.
+  restoreAnchor = recallScroll(props.sessionKey);
+  restoreLandedAt = 0;
+  restorePagesLeft = RESTORE_MAX_PAGES;
   nextTick(() => {
-    scrollToBottom(false);
+    if (!tryRestoreScroll()) scrollToBottom(false);
     updateActiveNode();
   });
   if (contentEl.value && "ResizeObserver" in window) {
@@ -644,6 +959,9 @@ onMounted(() => {
       if (roRaf !== null) return;
       roRaf = requestAnimationFrame(() => {
         roRaf = null;
+        // The same growth that pulls a pinned view back to the bottom pushes a
+        // restored one off its anchor, so both corrections belong here.
+        if (tryRestoreScroll()) return;
         if (props.forcePin || !userScrolledUp.value) scrollToBottom(false);
       });
     });
@@ -651,6 +969,12 @@ onMounted(() => {
   }
 });
 onBeforeUnmount(() => {
+  // The last chance to record where the reader was — the watcher only fires on
+  // a switch, and leaving the view entirely is not one.
+  if (props.sessionKey) {
+    const anchor = captureAnchor();
+    if (anchor) rememberScroll(props.sessionKey, anchor);
+  }
   ro?.disconnect();
   ro = null;
   if (roRaf !== null) {
@@ -700,6 +1024,7 @@ onBeforeUnmount(() => {
           <MessageBubble
             v-if="row.kind === 'bubble'"
             :data-mk="row.key"
+            :data-mts="row.ts"
             :role="row.role"
             :text="row.text"
             :ts="row.ts"
@@ -709,11 +1034,15 @@ onBeforeUnmount(() => {
           />
           <ToolUseBubble
             v-else
+            :data-mk="row.key"
+            :data-mts="row.ts"
             :tool="row.tool"
             :tool-id="row.toolId"
             :input="row.input"
             :ts="row.ts"
             :result="row.result"
+            :subagent="row.subagent"
+            @open-subagent="emit('openSubagent', $event)"
           />
         </template>
         <div v-if="isThinking && !loading" class="thinking">
@@ -792,7 +1121,7 @@ onBeforeUnmount(() => {
       v-if="showJumpButton"
       class="jump-btn"
       type="button"
-      @click="scrollToBottom()"
+      @click="onJumpToBottom"
     >
       ↓ {{ newCount > 0 ? `${newCount} new` : "New messages" }}
     </button>

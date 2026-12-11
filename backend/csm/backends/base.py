@@ -92,6 +92,10 @@ class Capability(StrEnum):
     INTERACTIVE_STREAM = "interactive_stream"
     # Adapter can reopen an existing external conversation id in a fresh PTY.
     RESUME_SESSION = "resume_session"
+    # Exact rollout ownership, deferred binding, and turn/question projection.
+    ROLLOUT_PROJECTION = "rollout_projection"
+    # Assistant completion can recover a transcript rotation verified by PID.
+    TRANSCRIPT_ROTATION = "transcript_rotation"
     # Adapter can resolve a human-readable title for an external session id
     # out of the CLI's own state store (codex: `threads.title` in
     # `state_<N>.sqlite`). Claude has no equivalent — it publishes titles as
@@ -102,7 +106,8 @@ class Capability(StrEnum):
     # derive events (claude: ~/.claude/projects/**/*.jsonl, codex:
     # ~/.codex/sessions/**/rollout-*.jsonl).
     #
-    # This gates the `scan_events()` fan-out in EventStream. Adapters that
+    # Together with EVENTS this gates EventStream's scan_events() fan-out.
+    # TRANSCRIPT additionally exposes the shared JSONL/chat API. Adapters that
     # spawn a CLI but have nothing to ingest MUST NOT declare it — that is
     # what lets a bare-PTY adapter join the registry without being polled,
     # and it is a stronger guarantee than "its artifact glob happens not to
@@ -113,11 +118,20 @@ class Capability(StrEnum):
     # message stream / be chatted with", both of which used to be spelled
     # `agent in ("claude", "codex")`.
     TRANSCRIPT = "transcript"
+    # Native structured event store without the JSONL/chat transcript API.
+    EVENTS = "events"
 
     # ---- Multi-agent config sync (P0 v3) ------------------------------
     # Adapter can read/write the CLI's memory files (CLAUDE.md / AGENTS.md)
     # via marker-fenced blocks. See docs/backends/multi_agent_sync_spec.md §8.
     SYNC_MEMORY = "sync_memory"
+    # Adapter can read/write the CLI's own LONG-TERM MEMORY STORE — the
+    # place a fact is retrieved from on demand, not the config file that
+    # is loaded on every turn. claude: `projects/<slug>/memory/`. codex:
+    # `~/.codex/memories/`. Distinct from SYNC_MEMORY on purpose: that one
+    # pays context on every turn, this one only when the fact is fetched.
+    # See docs/backends/session_memory_sync_spec.md §1.
+    MEMORY_STORE = "memory_store"
     # Adapter's CLI supports `mcp add / remove / list` subcommands. Probed
     # at construction; absent → sync layer skips this adapter for MCP.
     SYNC_MCP = "sync_mcp"
@@ -286,6 +300,7 @@ class AdapterArgvResult:
     argv: list[str]
     session_id: str | None = None
     prompt_appended: bool = False
+    env: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -711,6 +726,55 @@ class CLIAdapter(Protocol):
         skills are checked out in a skill-book repo and linked in — is NOT
         followed: `ExternalSkillSource` is raised instead, so CSM never
         deletes through a link into somebody's git working tree.
+        """
+
+    # -- long-term memory store (v3) --
+    # Guarded by Capability.MEMORY_STORE. The two CLIs shape their stores
+    # differently (claude: one file per fact plus an index; codex: one
+    # grep-able registry) and that difference is absorbed HERE — callers
+    # must never branch on adapter name (ADR-0004).
+
+    def memory_store_root(self, project_cwd: str | None) -> Path | None:
+        """Directory holding this CLI's memory store for `project_cwd`.
+
+        `None` means the adapter has no store for that scope — claude has
+        no global one (its memory is inherently per-project), codex has no
+        per-project one (its store is global and projects are sections
+        inside it). Returning None is a normal answer, not a failure.
+        """
+
+    def write_memory_store(
+        self,
+        entries: list[Any],
+        *,
+        project_cwd: str | None,
+    ) -> dict[str, Any]:
+        """Materialise CSM-owned `entries` (MemoryEntryDTO) into the store.
+
+        Contract:
+        - Content OUTSIDE the CSM marker fence is preserved byte-for-byte.
+          The agent writes its own memories into the same files; eating
+          them would be silent data loss the user cannot audit.
+        - Idempotent: a second call with identical args is observably
+          equivalent (see docs/backends/adapter_idempotency_contract.md).
+        - `entries == []` means "remove everything CSM owns here" — the
+          fence and its body files — NOT "leave things as they are".
+        - Creates the store skeleton if absent. Never runs git, even when
+          the store is a git repo (codex's is): the CLI reconciles its own
+          baseline on next start, and a CSM commit would race that.
+
+        Returns `{"written": [path], "pruned": [path], "root": str}`.
+        Raises NotImplementedError when MEMORY_STORE not in capabilities.
+        """
+
+    def read_memory_store(self, project_cwd: str | None) -> list[Any]:
+        """Read back the entries in this store that CSM does NOT own.
+
+        Returns MemoryEntryDTO. Everything inside the CSM fence (and, for
+        claude, every `csm_*.md` body file) is EXCLUDED — that exclusion is
+        the whole echo-loop defence, and it is structural rather than
+        tag-based so it cannot be defeated by a model forgetting to label
+        its output. See spec §5.
         """
 
     # -- misc --

@@ -102,8 +102,10 @@ async def test_a_field_written_outside_event_stream_is_still_pushed(sessionmaker
     finally:
         await watcher.stop()
 
-    assert [r["id"] for r in changed] == ["s1"]
-    assert changed[0]["current_tool"] == "Bash: pytest"
+    # The background poll may collect and push the change before the manual
+    # collection. Either route must deliver the updated field.
+    delivered = [*changed, *sink.rows]
+    assert any(r["id"] == "s1" and r["current_tool"] == "Bash: pytest" for r in delivered)
 
 
 @pytest.mark.asyncio
@@ -126,7 +128,9 @@ async def test_a_session_that_ends_is_pushed_then_dropped(sessionmaker_):
     # would never learn the session ended — it would sit on `running` forever.
     await _add(sessionmaker_, "s1")
     sink = RecordingSink()
-    watcher = SessionWatcher(sessionmaker_, sink, tick_interval_sec=0.01)
+    # This test drives collection manually; the fan-out test below covers
+    # the timer. Keep the timer from consuming the terminal transition first.
+    watcher = SessionWatcher(sessionmaker_, sink, tick_interval_sec=60)
     await watcher.start()
     try:
         await _set(sessionmaker_, "s1", status=SessionStatus.EXITED)
@@ -156,7 +160,8 @@ async def test_a_session_spawned_after_boot_is_pushed_as_a_usable_row(sessionmak
     finally:
         await watcher.stop()
 
-    row = changed[0]
+    # The scheduled collector may have delivered the new row already.
+    row = next(r for r in [*changed, *sink.rows] if r["id"] == "fresh")
     assert row["id"] == "fresh"
     for field in ("cwd", "type", "agent", "status", "title"):
         assert field in row, f"{field} missing — row is unrenderable on its own"

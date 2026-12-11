@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { ChoiceStep, ChoiceOption } from "@/lib/pendingChoice";
+import { ref, watch } from "vue";
 
 // Interactive-choice panel mirroring claude's AskUserQuestion / plan-approval
 // TUI. The parent runs the state machine and hands us one screen at a time:
@@ -15,7 +16,7 @@ const DOWN_KEY = "\u001b[B";
 const ENTER_KEY = "\r";
 const ESC_KEY = "\u001b";
 
-defineProps<{
+const props = defineProps<{
   step: ChoiceStep | null;
   phase: "answer" | "submit" | "submitting";
   progress?: string;
@@ -29,7 +30,10 @@ const emit = defineEmits<{
   (e: "confirm-multi"): void;
   (e: "submit"): void;
   (e: "key", keys: string): void;
+  (e: "answer-text", text: string): void;
 }>();
+const answerText = ref("");
+watch(() => props.step, () => { answerText.value = ""; });
 </script>
 
 <template>
@@ -41,7 +45,11 @@ const emit = defineEmits<{
         <span v-if="step.multiSelect" class="choice-tag">multi-select</span>
       </div>
       <!-- single-select: tap picks the row AND advances -->
-      <template v-if="!step.multiSelect">
+      <template v-if="step.freeText">
+        <textarea v-model="answerText" aria-label="Your answer" :disabled="disabled" />
+        <button :disabled="disabled || !answerText.trim()" @click="emit('answer-text', answerText)">Send answer</button>
+      </template>
+      <template v-else-if="!step.multiSelect">
         <button
           v-for="(opt, i) in step.options"
           :key="i"

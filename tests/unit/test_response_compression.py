@@ -18,6 +18,7 @@ import pytest
 from csm.main import RequireClientHeaderMiddleware
 from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import Response
 from httpx import ASGITransport, AsyncClient
 
 BIG = "x" * 8000
@@ -92,3 +93,62 @@ def test_real_app_registers_gzip_inside_the_header_middleware():
     assert stack.index("GZipMiddleware") > stack.index(
         "RequireClientHeaderMiddleware"
     ), f"gzip must sit inside the header middleware, got {stack}"
+
+
+# ---------- opaque binaries must keep their Content-Length ----------
+
+def test_opaque_file_requests_are_detected_from_the_url():
+    """The content type is not known until the response, by which point
+    `Accept-Encoding` has already been read — so the decision is made from the
+    URL. Only the two routes that serve file bytes verbatim qualify."""
+    from csm.main import _serves_opaque_bytes
+
+    def scope(path: str, qs: str = ""):
+        return {"type": "http", "path": path, "query_string": qs.encode()}
+
+    assert _serves_opaque_bytes(scope("/api/files/raw", "path=%2Ftmp%2Fa.pdf"))
+    assert _serves_opaque_bytes(scope("/api/files/inline/B64/pdfs/a.pdf"))
+    assert _serves_opaque_bytes(scope("/api/files/inline/B64/figures/a.jpg"))
+    # Text through the same routes still compresses — a multi-megabyte
+    # data-viz dump is exactly the case gzip was added for.
+    assert not _serves_opaque_bytes(scope("/api/files/inline/B64/index.html"))
+    assert not _serves_opaque_bytes(scope("/api/files/raw", "path=%2Ftmp%2Fa.py"))
+    # /preview renders HTML, whatever the file is.
+    assert not _serves_opaque_bytes(scope("/api/files/preview", "path=%2Ftmp%2Fa.pdf"))
+    assert not _serves_opaque_bytes(scope("/api/sessions"))
+
+
+@pytest.mark.asyncio
+async def test_pdf_keeps_content_length_so_pdfjs_can_range_request():
+    """The saving is not the point; the Content-Length is.
+
+    Compressing makes Starlette switch to `Transfer-Encoding: chunked` and drop
+    the length, and **pdf.js will not issue range requests without one**. A
+    46 MB paper then came down as one unbounded stream — the first page
+    rendered, and the remaining ~45 MB kept pulling and saturated the SSH
+    tunnel, so every poll behind it timed out. That is the "network error"
+    storm that followed opening a PDF.
+    """
+    from csm.main import SkipCompressionForOpaqueFiles
+
+    a = FastAPI()
+    a.add_middleware(GZipMiddleware, minimum_size=1024)
+    a.add_middleware(SkipCompressionForOpaqueFiles)
+
+    @a.get("/api/files/raw")
+    async def _raw() -> Response:
+        return Response(b"%PDF-1.7" + b"\0" * 8000, media_type="application/pdf")
+
+    @a.get("/api/files/inline/{rest:path}")
+    async def _inline(rest: str) -> Response:
+        return Response(BIG.encode(), media_type="text/html")
+
+    transport = ASGITransport(app=a)
+    async with AsyncClient(transport=transport, base_url="http://t") as c:
+        pdf = await c.get("/api/files/raw?path=%2Ftmp%2Fbig.pdf", headers=HEADERS)
+        html = await c.get("/api/files/inline/B64/report.html", headers=HEADERS)
+
+    assert pdf.headers.get("content-encoding") is None
+    assert "content-length" in pdf.headers
+    # …and the exclusion is narrow: text on the same prefix still compresses.
+    assert html.headers.get("content-encoding") == "gzip"

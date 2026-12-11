@@ -1,5 +1,25 @@
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { ref, computed, onBeforeUnmount, watch } from "vue";
+
+/**
+ * Everything needed to render a subagent card honestly. Built by
+ * MessageStream.subagentFor — see there for why `state` is never derived from
+ * the result's `ok` flag.
+ */
+export interface SubagentInfo {
+  agentId: string;
+  label: string;
+  desc: string;
+  async: boolean;
+  state: "running" | "done" | "failed";
+  statusWord?: string;
+  tool?: string;
+  toolArg?: string;
+  startedIso?: string;
+  durationMs?: number;
+  records?: number;
+  steps?: number;
+}
 
 interface Props {
   tool: string;
@@ -7,10 +27,13 @@ interface Props {
   input: unknown;
   ts?: string;
   /** Attached tool_use_result, if the paired result event has arrived. */
-  result?: { ok: boolean; preview: string } | null;
+  result?: { ok: boolean | null; preview: string } | null;
+  /** Present only when this call launched a subagent. */
+  subagent?: SubagentInfo;
 }
 
 const props = defineProps<Props>();
+const emit = defineEmits<{ (e: "openSubagent", agentId: string): void }>();
 const expanded = ref(false);
 
 const inputStr = computed(() => {
@@ -19,6 +42,14 @@ const inputStr = computed(() => {
   } catch {
     return String(props.input);
   }
+});
+
+// For an Agent call the `input` IS the prompt, so dumping it as JSON buries the
+// one thing worth reading in braces and escaped newlines.
+const promptText = computed(() => {
+  const inp = props.input as Record<string, unknown> | null;
+  const p = inp && typeof inp.prompt === "string" ? inp.prompt : "";
+  return p.trim();
 });
 
 // A concise one-line argument summary for the collapsed row. Prefer the field
@@ -56,32 +87,143 @@ const argPreview = computed(() => {
   }
 });
 
-const statusClass = computed(() =>
-  props.result ? (props.result.ok ? "ok" : "err") : "pending"
+const statusClass = computed(() => {
+  const s = props.subagent;
+  if (s) {
+    if (s.state === "running") return "pending";
+    return s.state === "failed" ? "err" : "ok";
+  }
+  return props.result ? (props.result.ok === null ? "returned" : props.result.ok ? "ok" : "err") : "pending";
+});
+
+// ── the running clock ──────────────────────────────────────────────────────
+// Ticks locally rather than from the server. The progress frames arrive at most
+// every 2s and only when something moved, so a timer driven by them would sit
+// still through a long tool call; and pushing a frame per second down the
+// tunnel to animate a counter is exactly the traffic the poller avoids.
+const now = ref(Date.now());
+let timer: ReturnType<typeof setInterval> | null = null;
+
+function stopClock() {
+  if (timer !== null) {
+    clearInterval(timer);
+    timer = null;
+  }
+}
+
+watch(
+  () => props.subagent?.state === "running" && !!props.subagent?.startedIso,
+  (ticking) => {
+    stopClock();
+    if (!ticking) return;
+    now.value = Date.now();
+    timer = setInterval(() => (now.value = Date.now()), 1000);
+  },
+  { immediate: true }
 );
+onBeforeUnmount(stopClock);
+
+function humanMs(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, "0")}m`;
+  // Under an hour, seconds still matter: the median agent runs about four
+  // minutes, so "4m" alone would look frozen for a whole minute at a time.
+  return `${m}:${String(sec).padStart(2, "0")}`;
+}
+
+const elapsed = computed(() => {
+  const s = props.subagent;
+  if (!s) return "";
+  if (s.state === "running") {
+    if (!s.startedIso) return "";
+    const started = Date.parse(s.startedIso);
+    if (!Number.isFinite(started)) return "";
+    return humanMs(now.value - started);
+  }
+  return s.durationMs === undefined ? "" : humanMs(s.durationMs);
+});
+
+// Line 2 exists only while it earns its place. A finished agent collapses back
+// to the same single dense line every other tool card uses.
+const showActivity = computed(
+  () => props.subagent?.state === "running"
+);
+
+const headline = computed(() => {
+  const s = props.subagent;
+  if (!s) return argPreview.value;
+  return [s.label, s.desc].filter(Boolean).join(" · ") || argPreview.value;
+});
 </script>
 
 <template>
-  <div class="tool-card" :class="{ open: expanded }">
+  <div class="tool-card" :class="{ open: expanded, agent: !!subagent }">
     <!-- Collapsed: single dense line. Never a multi-line pre by default. -->
     <button type="button" class="tool-row" @click="expanded = !expanded">
-      <span class="zap">⚡</span>
+      <span class="zap">{{ subagent ? "🧠" : "⚡" }}</span>
       <span class="t-name">{{ tool }}</span>
-      <span class="t-arg" dir="rtl" :title="argPreview">{{ argPreview }}</span>
+      <span class="t-arg" dir="rtl" :title="headline">{{ headline }}</span>
+      <span v-if="elapsed" class="t-time">{{ elapsed }}</span>
       <span :class="['t-status', statusClass]">
-        <template v-if="!result">·</template>
+        <template v-if="subagent">
+          <template v-if="subagent.state === 'running'">◐</template>
+          <template v-else-if="subagent.state === 'failed'">✕</template>
+          <template v-else>✓</template>
+        </template>
+        <template v-else-if="!result">·</template>
+        <template v-else-if="result.ok === null">—</template>
         <template v-else-if="result.ok">✓</template>
         <template v-else>✕</template>
       </span>
     </button>
+
+    <!-- Live activity, second line, running agents only. -->
+    <div v-if="showActivity" class="agent-activity">
+      <span class="spin">◐</span>
+      <template v-if="subagent?.tool">
+        <span class="a-tool">{{ subagent.tool }}</span>
+        <span v-if="subagent.toolArg" class="a-arg" dir="rtl">{{
+          subagent.toolArg
+        }}</span>
+      </template>
+      <!-- No unanswered call: it is between steps, which is a real state and
+           reads better than a stale tool name. -->
+      <span v-else class="a-idle">思考中…</span>
+    </div>
+
     <div v-if="expanded" class="tool-detail">
-      <div class="section-label">input</div>
-      <pre class="section-code">{{ inputStr }}</pre>
+      <template v-if="subagent">
+        <div class="section-label">prompt</div>
+        <pre class="section-code">{{ promptText || inputStr }}</pre>
+        <div class="agent-meta">
+          <span v-if="subagent.statusWord" class="meta-warn">{{
+            subagent.statusWord
+          }}</span>
+          <span v-if="subagent.records">{{ subagent.records }} 条记录</span>
+          <span v-if="subagent.steps">{{ subagent.steps }} 步</span>
+        </div>
+        <button
+          type="button"
+          class="open-agent"
+          @click.stop="emit('openSubagent', subagent.agentId)"
+        >
+          查看完整过程 ›
+        </button>
+      </template>
+      <template v-else>
+        <div class="section-label">input</div>
+        <pre class="section-code">{{ inputStr }}</pre>
+      </template>
       <template v-if="result">
-        <div class="section-label">result ({{ result.ok ? "ok" : "error" }})</div>
+        <div class="section-label">result ({{ result.ok === null ? "returned" : result.ok ? "ok" : "error" }})</div>
         <pre class="section-code">{{ result.preview }}</pre>
       </template>
-      <div v-else class="section-label pending">waiting for result…</div>
+      <div v-else-if="!subagent" class="section-label pending">
+        waiting for result…
+      </div>
     </div>
   </div>
 </template>
@@ -93,6 +235,9 @@ const statusClass = computed(() =>
   border: 1px solid var(--outline-soft);
   border-radius: 10px;
   overflow: hidden;
+}
+.tool-card.agent {
+  border-color: var(--outline);
 }
 .tool-row {
   display: flex;
@@ -129,6 +274,13 @@ const statusClass = computed(() =>
   /* rtl keeps the tail (filename) visible when truncated */
   text-align: left;
 }
+.t-time {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-soft);
+}
 .t-status {
   flex-shrink: 0;
   font-size: 12px;
@@ -141,6 +293,50 @@ const statusClass = computed(() =>
   color: var(--danger);
 }
 .t-status.pending {
+  color: var(--text-faint);
+}
+
+.agent-activity {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 7px 30px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-soft);
+  min-width: 0;
+}
+.spin {
+  display: inline-block;
+  animation: spin 1.6s linear infinite;
+  color: var(--text-faint);
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+/* A phone that asks for less motion gets a static glyph, not a spinner it
+   cannot turn off. */
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+}
+.a-tool {
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.a-arg {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: left;
+  color: var(--text-faint);
+}
+.a-idle {
   color: var(--text-faint);
 }
 
@@ -174,5 +370,31 @@ const statusClass = computed(() =>
   white-space: pre-wrap;
   word-break: break-all;
   color: var(--text);
+}
+.agent-meta {
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.meta-warn {
+  color: var(--danger);
+}
+.open-agent {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+  padding: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--outline-soft);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.open-agent:active {
+  background: var(--surface-1);
 }
 </style>

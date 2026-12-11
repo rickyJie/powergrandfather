@@ -177,6 +177,27 @@ class CodexRawRecord:
     obj: dict[str, Any]
 
 
+def _is_codex_subagent_session(payload: dict[str, Any]) -> bool:
+    """Return whether session_meta describes a spawned Codex agent.
+
+    Current Codex writes both ``thread_source=subagent`` and a structured
+    ``source.subagent`` object. Accept either shape so older rollouts and
+    minor schema changes do not leak child lifecycle events into the parent.
+    """
+    if payload.get("thread_source") == "subagent" or payload.get("source") == "subagent":
+        return True
+    source = payload.get("source")
+    return isinstance(source, dict) and isinstance(source.get("subagent"), dict)
+
+
+def _is_codex_usage_record(obj: dict[str, Any]) -> bool:
+    """Usage is the only child-rollout event attributed to its parent."""
+    if obj.get("type") != "event_msg":
+        return False
+    payload = obj.get("payload")
+    return isinstance(payload, dict) and payload.get("type") == "token_count"
+
+
 @dataclass
 class _CodexFileState:
     offset: int = 0
@@ -185,6 +206,7 @@ class _CodexFileState:
     codex_session_id: str = ""   # bootstrapped from line 0
     project_path: str = ""       # bootstrapped from line 0
     model: str = ""              # bootstrapped from line 0 (session_meta.model)
+    is_subagent: bool = False     # child rollout reusing its parent's session_id
     # True once we've logged the "empty session_id" warning for this file,
     # so we don't spam the log every scan tick.
     warned_empty_id: bool = False
@@ -220,6 +242,7 @@ class CodexRolloutTailer:
                 "codex_session_id": s.codex_session_id,
                 "project_path": s.project_path,
                 "model": s.model,
+                "is_subagent": s.is_subagent,
             }
             for p, s in self._state.items()
         }
@@ -228,10 +251,13 @@ class CodexRolloutTailer:
         for p, d in snap.items():
             project_path = d.get("project_path", "")
             codex_session_id = d.get("codex_session_id", d.get("session_id", ""))
+            is_subagent = bool(d.get("is_subagent", False))
             # FileState stores the offset and external id, but not cwd. Read
             # the small first record so post-restart events retain project
-            # attribution without replaying the entire rollout.
-            if not project_path:
+            # attribution and child-rollout classification without replaying
+            # the entire rollout. Older in-memory snapshots also lack the
+            # classification flag, so bootstrap those from session_meta too.
+            if not project_path or "is_subagent" not in d:
                 try:
                     with open(p, encoding="utf-8") as f:
                         first = json.loads(f.readline())
@@ -241,6 +267,7 @@ class CodexRolloutTailer:
                         codex_session_id = codex_session_id or str(
                             payload.get("session_id") or payload.get("id") or ""
                         )
+                        is_subagent = _is_codex_subagent_session(payload)
                 except (OSError, json.JSONDecodeError):
                     pass
             self._state[p] = _CodexFileState(
@@ -250,6 +277,7 @@ class CodexRolloutTailer:
                 codex_session_id=codex_session_id,
                 project_path=project_path,
                 model=d.get("model", ""),
+                is_subagent=is_subagent,
             )
             self._known_paths.add(p)
 
@@ -288,6 +316,8 @@ class CodexRolloutTailer:
                 fs.line_no = 0
                 fs.codex_session_id = ""
                 fs.project_path = ""
+                fs.model = ""
+                fs.is_subagent = False
                 fs.warned_empty_id = False
 
             if st.st_size == fs.offset:
@@ -319,19 +349,14 @@ class CodexRolloutTailer:
                         )
                     if not fs.project_path:
                         fs.project_path = str(payload.get("cwd") or "")
+                    fs.is_subagent = _is_codex_subagent_session(payload)
 
-                # Model bootstrap: codex 0.145+ does NOT put model in
-                # session_meta — it lives in `turn_context.payload.model`
-                # (emitted per-turn since a session can switch models).
-                # The first record whose payload carries `model` seeds our
-                # cached view; the first successful hit wins and stays
-                # (matches "session started with model X" semantics —
-                # subsequent turn switches aren't reflected in USAGE
-                # attribution today; deferred until we see it matters).
+                # turn_context is emitted each turn and may change model.
+                # Usage belongs to that turn's model, not the first model.
                 _payload_generic = obj.get("payload")
                 if isinstance(_payload_generic, dict):
                     _m = _payload_generic.get("model")
-                    if _m and not fs.model:
+                    if _m and (not fs.model or obj.get("type") == "turn_context"):
                         fs.model = str(_m)
 
                 if not fs.codex_session_id:
@@ -350,6 +375,15 @@ class CodexRolloutTailer:
                             obj.get("type"),
                         )
                         fs.warned_empty_id = True
+                    continue
+
+                # A spawned agent writes its parent's session_id into
+                # session_meta. Forwarding its lifecycle and task_complete
+                # records would therefore mark the parent turn complete and
+                # trigger a window notification for an intermediate result.
+                # Keep token_count so the child model spend remains included
+                # in the parent session's usage totals.
+                if fs.is_subagent and not _is_codex_usage_record(obj):
                     continue
 
                 records.append(

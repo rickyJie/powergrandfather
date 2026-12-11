@@ -1,4 +1,4 @@
-import { http, pollGet, wsUrl } from './client'
+import { http, pollGet, SLOW_POLL_TIMEOUT_MS, wsUrl } from './client'
 
 export interface SessionRow {
   id: string
@@ -39,8 +39,31 @@ export interface SessionRow {
   rollout_path?: string | null
   // Deprecated alias for `rollout_path`.
   codex_rollout_path?: string | null
+  // Additive: the backend's own resumability answer. Reading it here keeps
+  // one source of truth; the per-agent branches in the components are the
+  // fallback for API responses that predate the field.
+  resumable?: boolean
   highlighted?: boolean
   archived_at?: string | null
+  runtime?: SessionRuntime | null
+}
+
+export interface SessionRuntime {
+  binding_id: string
+  conversation_id: string
+  runtime_epoch: number
+  profile_id: string
+  profile_schema_version: number
+  control: 'pty' | 'acp' | 'ndjson'
+  events: 'artifact' | 'acp' | 'ndjson' | 'none'
+  protocol_version: string | null
+  features: string[]
+}
+
+/** Only ACP sessions need conversion before resuming as a terminal. */
+export function shouldResumeInTerminal(row: SessionRow | undefined): boolean {
+  return row?.runtime?.control === 'acp'
+    && ['opencode', 'cursor-agent', 'pi'].includes(row.agent || row.backend || '')
 }
 
 export interface CreateSessionPayload {
@@ -53,10 +76,14 @@ export interface CreateSessionPayload {
   session_project_id?: string | null
   // Multi-agent v2 explicit override. Omit to use user default agent.
   agent?: string
+  profile_id?: string
+  start_async?: boolean
   // Catalogue launcher (e.g. "stepcode") that wraps the agent's own command.
   // Orthogonal to `agent` — the wrapped agent keeps every capability, so the
   // session is still fully chattable and resumable.
   launcher?: string
+  // Opt-in to Claude Code's background mode. Omitted = off.
+  allow_background?: boolean
 }
 
 export interface SessionListResult {
@@ -172,8 +199,10 @@ export const sessionsApi = {
     const { data } = await http.post('/api/sessions/purge-history')
     return data as { purged: number; ids: string[] }
   },
-  resume: async (id: string) => {
-    const { data } = await http.post(`/api/sessions/${id}/resume`)
+  resume: async (id: string, startAsync = false, terminal = false) => {
+    const { data } = await http.post(`/api/sessions/${id}/resume`, null, {
+      params: terminal ? { terminal: true } : startAsync ? { start_async: true } : undefined,
+    })
     return data as SessionRow
   },
   reapStale: async () => {
@@ -185,7 +214,13 @@ export const sessionsApi = {
   // `diff` = full edit history for one path (chronological, oldest first).
   changes: async (id: string) => {
     // pollGet: connect-critical (loaded on session open) — fast-fail + retry.
-    const { data } = await pollGet(`/api/sessions/${id}/changes`)
+    // The one poll path that needs more than POLL_TIMEOUT_MS: it parses the
+    // transcript, and its measured server-side p95 is 1503ms against 276-432ms
+    // for every other endpoint on this path. Cutting it at 2s would abandon
+    // work that was about to land.
+    const { data } = await pollGet(`/api/sessions/${id}/changes`, {
+      timeout: SLOW_POLL_TIMEOUT_MS,
+    })
     return data as {
       sid: string
       total_edits: number

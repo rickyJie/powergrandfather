@@ -119,6 +119,71 @@ function appHasFocus(): boolean {
     && document.hasFocus()
 }
 
+// ── hold a bodyless NEW_MESSAGE until its words arrive ──────────────────────
+// A NEW_MESSAGE row is created by whichever producer reports the turn first,
+// and that is always the Stop hook, which carries no assistant text. The JSONL
+// tail supplies the body 3-5s later on the SAME row id.
+//
+// Repainting via a second showNotification() with the same tag is what the
+// spec says should replace the popup in place, and it does not do so
+// everywhere — the observed result was TWO popups, the first blank and the
+// second with the preview. Correctness cannot rest on replacement semantics we
+// do not control, so hold the bodyless one instead and fire exactly once.
+//
+// The wait only costs latency on a window that is by definition unfocused, and
+// it is capped: if the words never come, the blank notification still fires.
+// That is the honest fallback — the previous turn's reply is not (see
+// notification_bus._absorb_duplicate_assistant_done).
+const BODY_WAIT_MS = 6000
+const held = new Map<string, number>()
+
+/**
+ * Fire for `n`, exactly once.
+ *
+ * `isBodyUpdate` marks the second push of the same row — the one that only
+ * added the words. Whether that push may alert depends entirely on whether the
+ * hold is still running, and `held.has(id)` answers that precisely: still held
+ * means nothing has been shown yet, so this becomes the row's one and only
+ * popup. Already expired means a blank popup is on screen, and all we can do
+ * is attempt the in-place repaint — never a second alert.
+ */
+export function queueDesktopNotify(
+  n: NotificationRow,
+  opts: { isBodyUpdate?: boolean } = {},
+): void {
+  const timer = held.get(n.id)
+  if (timer != null) {
+    clearTimeout(timer)
+    held.delete(n.id)
+    void maybeDesktopNotify(n)
+    return
+  }
+  if (opts.isBodyUpdate) {
+    void maybeDesktopNotify(n, { renotify: false })
+    return
+  }
+  if (n.body) {
+    void maybeDesktopNotify(n)
+    return
+  }
+  held.set(n.id, window.setTimeout(() => {
+    held.delete(n.id)
+    void maybeDesktopNotify(n)
+  }, BODY_WAIT_MS))
+}
+
+/**
+ * Drop a held notification without firing — the row was read or dismissed
+ * (commonly from the phone) inside the wait window, so the popup would be
+ * stale before it ever appeared.
+ */
+export function cancelDesktopNotify(n: NotificationRow): void {
+  const timer = held.get(n.id)
+  if (timer == null) return
+  clearTimeout(timer)
+  held.delete(n.id)
+}
+
 function urlForNotification(n: NotificationRow): string {
   // Deep-link to the session it concerns (route is /sessions/:sid); otherwise
   // the sessions list.
@@ -130,8 +195,15 @@ function urlForNotification(n: NotificationRow): string {
  * is enabled, permission is granted, we're in a secure context, the type is
  * high-signal, and the app is NOT focused. Deduped per session via `tag` so a
  * chatty session collapses into one popup instead of a stream.
+ *
+ * `renotify: false` re-renders the popup already on screen (same tag) without
+ * alerting again — for repainting a NEW_MESSAGE whose body landed 3-5s after
+ * the row did. Same role as `setOnlyAlertOnce` on the Android tray.
  */
-export async function maybeDesktopNotify(n: NotificationRow): Promise<void> {
+export async function maybeDesktopNotify(
+  n: NotificationRow,
+  opts: { renotify?: boolean } = {},
+): Promise<void> {
   if (!isDesktopNotifEnabled()) return
   if (!desktopNotifSupported() || !window.isSecureContext) return
   if (Notification.permission !== 'granted') return
@@ -149,7 +221,7 @@ export async function maybeDesktopNotify(n: NotificationRow): Promise<void> {
       body,
       // Collapse repeat pushes from the same session into one popup.
       tag: n.session_id ? `csm-sess-${n.session_id}` : `csm-notif-${n.id}`,
-      renotify: true,
+      renotify: opts.renotify ?? true,
       icon: '/pwa-192x192.png',
       badge: '/pwa-64x64.png',
       // `clientId` / `standalone` describe the window that fired this — the SW

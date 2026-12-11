@@ -27,6 +27,8 @@ import re
 from typing import Any
 
 from csm.core.codex_events import codex_tool_call
+from csm.core.codex_messages import codex_question_replies, visible_codex_message
+from csm.core.codex_results import codex_receipt, codex_result_ok
 from csm.core.transcript_provenance import is_injected_user_record
 
 # Claude Code injects control scaffolding into the JSONL as ordinary "user"
@@ -74,6 +76,14 @@ _COMPACT_NOISE_RE = re.compile(r"^Compacted\b.*$", re.IGNORECASE)
 _TASK_NOTIFICATION_KIND = "task-notification"
 _TASK_SUMMARY_RE = re.compile(r"<summary>\s*(.*?)\s*</summary>", re.DOTALL)
 _TASK_STATUS_RE = re.compile(r"<status>\s*(.*?)\s*</status>", re.DOTALL)
+# The envelope also names the tool_use it answers, and that is the whole
+# completion signal for an async subagent: its tool_result was filed at LAUNCH,
+# so nothing else in this transcript ever says it finished. Pairing this back
+# to the card costs a regex and removes any need to poll a running agent to
+# learn it stopped — polling is then only for "what is it doing right now".
+# Present on 354 of 355 local notifications; a background Bash reports through
+# the same envelope, so the id may well point at a card that is not an agent.
+_TASK_TOOL_USE_ID_RE = re.compile(r"<tool-use-id>\s*(.*?)\s*</tool-use-id>", re.DOTALL)
 
 
 def _task_notification_note(
@@ -96,7 +106,88 @@ def _task_notification_note(
     if status and status != "completed":
         note["text"] = f"{line} [{status}]"
         note["level"] = "warning"
+    tool_id_m = _TASK_TOOL_USE_ID_RE.search(text)
+    tool_id = tool_id_m.group(1).strip() if tool_id_m else ""
+    if tool_id:
+        note["tool_id"] = tool_id
+    if status:
+        # Carried separately from the rendered text because the card reads it
+        # to pick a glyph. Local spread: completed 348, failed 5, stopped 1,
+        # killed 1 — so "not completed" is rare enough to look different and
+        # common enough to be worth distinguishing.
+        note["task_status"] = status
     return note
+
+
+# ── the parent-side pointer to a subagent's own transcript ──────────────────
+# A subagent does NOT write into the transcript that launched it. Its records
+# go to a separate file, `<project>/<parent_sid>/subagents/agent-<agentId>.jsonl`,
+# and the ONLY link between the two is `toolUseResult.agentId` on the record
+# carrying the tool_result. The content block itself is a dead end: its text is
+# launch metadata ("Async agent launched successfully…"), never the agent's work.
+#
+# Keyed on that field and never on the tool's name — the name is already on its
+# second value (`Task` in older releases, `Agent` now), so matching it would
+# turn every subagent card back into a dead end on the next rename, silently.
+# Same reasoning as `_agent_supports()`.
+#
+# One more consequence worth stating: because the result block arrives the
+# instant the agent is *launched* and carries no error, a card that reads it
+# straight shows a green tick for the whole run. The launch status is exported
+# here precisely so the UI can tell "started" from "finished" instead.
+# The payload comes in TWO shapes and they overlap in only three keys, so
+# nothing may be read unconditionally (measured over all 328 launches in the
+# local corpus — 204 async, 124 sync; the sync half is not a legacy form):
+#
+#   async: agentId isAsync status description prompt outputFile
+#          canReadOutputFile [resolvedModel on 137 of 204]
+#   sync:  agentId status agentType content prompt totalDurationMs
+#          totalTokens totalToolUseCount usage [toolStats on 121 of 124]
+#
+# The split is what the card must render around. An async result is filed the
+# moment the agent is LAUNCHED, so it describes an intention and its stats do
+# not exist yet — that one needs the live progress feed. A sync result is filed
+# when the agent FINISHED, so duration and tool count are already in hand and
+# no polling is needed to show them.
+#
+# `ok` is worthless on both: all 124 sync results carry is_error=False,
+# including one whose entire content is "There's an issue with the selected
+# model … you may not have access to it". Success is not observable here; do
+# not let the UI claim it.
+def _subagent_fields(obj: dict[str, Any]) -> dict[str, Any]:
+    """Subagent identity + whatever stats this shape carries, or {} if this
+    result didn't launch one."""
+    tur = obj.get("toolUseResult")
+    # 53 of 1155 local records file a bare string under this key.
+    if not isinstance(tur, dict):
+        return {}
+    agent_id = tur.get("agentId")
+    if not isinstance(agent_id, str) or not agent_id:
+        return {}
+    out: dict[str, Any] = {"agent_id": agent_id, "agent_async": bool(tur.get("isAsync"))}
+    for src, dst in (
+        ("status", "agent_launch_status"),
+        # async only
+        ("description", "agent_desc"),
+        ("resolvedModel", "agent_model"),
+        # sync only. For an async launch the type lives on the *tool_use* side
+        # (`input.subagent_type`), which the client already has paired by
+        # tool_id — routing is per-record and cannot reach across.
+        ("agentType", "agent_type"),
+    ):
+        v = tur.get(src)
+        if isinstance(v, str) and v:
+            out[dst] = v
+    for src, dst in (
+        ("totalDurationMs", "agent_duration_ms"),
+        ("totalToolUseCount", "agent_tool_count"),
+    ):
+        v = tur.get(src)
+        # bool is an int; a stray True must not render as "1 step".
+        if isinstance(v, int) and not isinstance(v, bool):
+            out[dst] = v
+    return out
+
 
 def _clean_user_text(text: str) -> str:
     """Strip Claude Code's local-command / slash-command scaffolding from a
@@ -150,6 +241,13 @@ def route_record(obj: dict[str, Any]) -> list[dict[str, Any]]:
     content = msg.get("content")
     role = msg.get("role")
     blocks = _normalize_blocks(content)
+    # `toolUseResult` is a sibling of `message`, so it names no block and can
+    # only be attributed when the record holds exactly one tool_result. That is
+    # every such record in the local corpus (1155/1155), but the guard is here
+    # rather than the assumption.
+    n_results = sum(
+        1 for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"
+    )
     out: list[dict[str, Any]] = []
     for blk in blocks:
         bt = blk.get("type") if isinstance(blk, dict) else None
@@ -191,13 +289,18 @@ def route_record(obj: dict[str, Any]) -> list[dict[str, Any]]:
         elif bt == "tool_result":
             preview = _result_preview(blk.get("content"))
             ok = not bool(blk.get("is_error"))
-            out.append({
+            res: dict[str, Any] = {
                 "type": "tool_use_result",
                 "ts": ts,
                 "tool_id": blk.get("tool_use_id", ""),
                 "ok": ok,
                 "preview": preview,
-            })
+            }
+            if n_results == 1:
+                # Absent on every ordinary tool result — a consumer testing
+                # `"agent_id" in ev` is asking exactly the right question.
+                res.update(_subagent_fields(obj))
+            out.append(res)
     return out
 
 
@@ -211,6 +314,10 @@ def _route_codex_record(obj: dict[str, Any], ts: str) -> list[dict[str, Any]]:
     """
     rec_type = obj.get("type")
     if rec_type == "response_item":
+        payload = obj.get("payload")
+        if isinstance(payload, dict) and payload.get("type") == "message":
+            message = visible_codex_message(payload)
+            return [{**message, "ts": ts}] if message else []
         return _route_codex_tool_record(obj, ts)
     if rec_type == "session_meta":
         # Optional: surface as a system_note so the user sees "session
@@ -233,7 +340,9 @@ def _route_codex_record(obj: dict[str, Any], ts: str) -> list[dict[str, Any]]:
         text = str(payload.get("message") or "")
         if not text:
             return []
-        return [{"type": "user_message", "ts": ts, "text": text}]
+        text, replies = codex_question_replies(text)
+        return [{"type": "user_message", "ts": ts, "text": text,
+                 **({"question_replies": replies} if replies else {})}]
     if pt == "task_complete":
         text = str(payload.get("last_agent_message") or "")
         if not text:
@@ -244,6 +353,17 @@ def _route_codex_record(obj: dict[str, Any], ts: str) -> list[dict[str, Any]]:
         # transcript just stops mid-thought with no explanation.
         reason = str(payload.get("reason") or "aborted")
         return [{"type": "system_note", "ts": ts, "text": f"[turn {reason}]"}]
+    if pt == "item_completed":
+        item = payload.get("item")
+        if isinstance(item, dict) and item.get("type") == "CommandExecution":
+            tool_id = item.get("call_id") or item.get("id")
+            if tool_id:
+                return [{"type": "tool_use_result", "ts": ts, "tool_id": str(tool_id),
+                         "ok": codex_result_ok(item),
+                         "preview": _result_preview(item.get("aggregated_output", item.get("output")))}]
+    if pt == "request_user_input":
+        return [{"type": "tool_use_start", "ts": ts, "tool": "request_user_input",
+                 "tool_id": str(payload.get("call_id") or ""), "input": payload}]
     # token_count / task_started / agent_message etc. — not surfaced in the
     # chat feed. agent_message is deliberately skipped: task_complete's
     # `last_agent_message` is a verbatim copy of the final one (50/50 on
@@ -298,12 +418,96 @@ def _route_codex_tool_record(obj: dict[str, Any], ts: str) -> list[dict[str, Any
             "tool_id": tool_id,
             # Codex has no per-call error flag; a failed command reports
             # through its output text like any other result.
-            "ok": True,
+            "ok": codex_result_ok(payload.get("output")),
+            "pending_resolved": not codex_receipt(payload.get("output")),
             "preview": _result_preview(payload.get("output")),
         }]
 
     # reasoning / message / other response_items carry no chat content.
     return []
+
+
+class TranscriptRouter:
+    """Per-file routing state shared across history and incremental reads.
+
+    Dual-written messages have different timestamps. Match their turn/phase
+    and source occurrence, preserving intentional repeated text in one source.
+    """
+
+    def __init__(self) -> None:
+        self.turn_id: str | None = None
+        self.seen: dict[tuple, dict[str, int]] = {}
+        self.ids: dict[str, None] = {}
+        self.tool_ids: dict[str, None] = {}
+
+    def route(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
+        payload = obj.get("payload") or {}
+        if not isinstance(payload, dict):
+            return route_record(obj)
+        pt = payload.get("type")
+        if (self.turn_id is None and obj.get("type") == "response_item"
+                and pt == "message"):
+            meta = payload.get("internal_chat_message_metadata_passthrough")
+            response_turn = meta.get("turn_id") if isinstance(meta, dict) else None
+            if not response_turn:
+                response_turn = payload.get("turn_id")
+            if isinstance(response_turn, str) and response_turn:
+                self.turn_id = response_turn
+        if obj.get("type") == "event_msg" and pt == "task_started":
+            self.turn_id = payload.get("turn_id")
+            if not self.turn_id:
+                self.seen.clear()
+                self.ids.clear()
+                self.tool_ids.clear()
+        if (obj.get("type") == "event_msg" and pt == "task_complete"
+                and payload.get("turn_id") and self.turn_id
+                and payload["turn_id"] != self.turn_id):
+            return []
+        events = route_record(obj)
+        # Modern item_completed message envelopes can mirror response_item.
+        if obj.get("type") == "event_msg" and pt == "item_completed":
+            item = payload.get("item")
+            if isinstance(item, dict) and item.get("type") in ("UserMessage", "AgentMessage"):
+                message = visible_codex_message({**item,
+                    "role": "user" if item["type"] == "UserMessage" else "assistant",
+                    "turn_id": payload.get("turn_id")})
+                events = [{**message, "ts": obj.get("timestamp", "")}] if message else []
+        out = []
+        for event in events:
+            if (event["type"] == "tool_use_result" and pt == "item_completed"
+                    and event["tool_id"] not in self.tool_ids):
+                # CommandExecution ids need not match the model call_id.
+                # Do not invent a pairing or create an orphan result card.
+                continue
+            if event["type"] == "tool_use_start" and obj.get("type") in ("response_item", "event_msg"):
+                if event["tool_id"] and event["tool_id"] in self.tool_ids:
+                    continue
+                self.tool_ids[event["tool_id"]] = None
+                if len(self.tool_ids) > 4096:
+                    self.tool_ids.pop(next(iter(self.tool_ids)))
+            if event["type"] not in ("user_message", "assistant_text") or obj.get("type") not in ("response_item", "event_msg"):
+                out.append(event)
+                continue
+            source = obj.get("type") + ":" + str(pt)
+            phase = event.get("phase") or ("final_answer" if event["type"] == "assistant_text" else "user")
+            key = (event.get("turn_id") or self.turn_id, event["type"], phase, event["text"])
+            if pt == "task_complete" and key in self.seen:
+                continue
+            message_id = event.get("message_id")
+            if message_id and message_id in self.ids:
+                continue
+            counts = self.seen.setdefault(key, {})
+            if len(self.seen) > 4096:
+                self.seen.pop(next(iter(self.seen)))
+            previous = max(counts.values(), default=0)
+            counts[source] = counts.get(source, 0) + 1
+            if message_id:
+                self.ids[message_id] = None
+                if len(self.ids) > 4096:
+                    self.ids.pop(next(iter(self.ids)))
+            if counts[source] > previous:
+                out.append(event)
+        return out
 
 
 def _truncate_input(value: Any, limit: int = 2000) -> Any:

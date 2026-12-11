@@ -332,6 +332,86 @@ async def test_purge_history_bulk_wipes_ended_leaves_live_alone(api_client):
     assert r2.json() == {"purged": 0, "ids": []}
 
 
+@pytest.mark.parametrize("agent", ["opencode", "cursor-agent"])
+@pytest.mark.parametrize("has_native_id", [True, False])
+@pytest.mark.parametrize("old_control", ["pty", "acp"])
+async def test_resume_preserves_native_identity_for_terminal_and_acp_sessions(
+    api_client, monkeypatch, has_native_id, old_control, agent,
+):
+    from csm.backends.catalogue import CliSpec
+    from csm.backends.cursor_agent.adapter import CursorAgentAdapter
+    from csm.backends.opencode.adapter import OpenCodeAdapter
+    from csm.models import Conversation, RuntimeBinding
+
+    client, sm, _projects_dir = api_client
+    manager = client._transport.app.state.session_manager
+    adapter_type = OpenCodeAdapter if agent == "opencode" else CursorAgentAdapter
+    adapter = adapter_type(CliSpec(
+        id=agent, label=agent, kind="external",
+        bins=(agent,), argv=("{bin}",),
+    ), binary="/opt/opencode")
+    if agent not in manager._registry:
+        manager._registry.register(adapter)
+    client._transport.app.state.adapter_registry = manager._registry
+    async with sm() as db:
+        old = SessRow(cwd="/tmp", type=SessionType.INTERACTIVE,
+                      status=SessionStatus.EXITED, agent=agent,
+                      external_session_id="ses_original" if has_native_id else None)
+        db.add(old)
+        await db.flush()
+        conversation = Conversation()
+        db.add(conversation)
+        await db.flush()
+        db.add(RuntimeBinding(
+            conversation_id=conversation.id, session_id=old.id, runtime_epoch=1,
+            profile_id="acp-v1" if old_control == "acp" else "terminal-v1",
+            profile_schema_version=1, control_kind=old_control,
+            event_kind="acp" if old_control == "acp" else "none",
+            command_snapshot=[agent, "acp"] if old_control == "acp" else [agent],
+            feature_snapshot=["resume"],
+        ))
+        await db.commit()
+        old_id = old.id
+        conversation_id = conversation.id
+    captured = {}
+
+    async def create(**kwargs):
+        captured.update(kwargs)
+        async with sm() as db:
+            fresh = SessRow(cwd=kwargs["cwd"], type=SessionType.INTERACTIVE,
+                            status=SessionStatus.RUNNING, agent=agent,
+                            external_session_id=kwargs["resume_from"])
+            db.add(fresh)
+            await db.commit()
+            await db.refresh(fresh)
+            return fresh
+
+    monkeypatch.setattr(manager, "create_session", create)
+    resume_url = f"/api/sessions/{old_id}/resume"
+    if old_control == "pty":
+        response = await client.post(resume_url, params={"terminal": "true"})
+        assert response.status_code == 422
+        assert response.json()["detail"] == "terminal conversion requires an ACP session"
+        assert not captured
+
+    response = await client.post(
+        resume_url, params={"terminal": "true"} if old_control == "acp" else None,
+    )
+    if not has_native_id:
+        assert response.status_code == 422, response.text
+        expected = "ACP session has no external session id" if old_control == "acp" else "native session ID"
+        assert expected in response.json()["detail"]
+        assert not captured
+        return
+    assert response.status_code == 200, response.text
+    assert captured["resume_from"] == "ses_original"
+    assert captured["runtime_profile"].control.value == "pty"
+    assert captured["conversation_id"] == conversation_id
+    async with sm() as db:
+        old = await db.get(SessRow, old_id)
+        assert old.superseded_by == response.json()["id"]
+
+
 async def test_legacy_codex_resume_recovers_id_from_rollout(
     api_client, monkeypatch,
 ):
@@ -378,6 +458,86 @@ async def test_legacy_codex_resume_recovers_id_from_rollout(
         assert old.external_session_id == "legacy-rollout-id"
         assert old.rollout_path
         assert old.superseded_by == response.json()["id"]
+
+
+async def test_codex_resume_repairs_id_that_disagrees_with_its_rollout(
+    api_client, monkeypatch,
+):
+    """Resume must follow the transcript shown by this CSM history row."""
+    client, sm, _projects_dir = api_client
+    from csm.config import settings
+
+    old_id = await _plant_codex_session(
+        sm,
+        settings.codex_sessions_dir,
+        cwd="/tmp",
+        external_session_id="real-rollout-thread",
+        calls=[],
+    )
+    async with sm() as db:
+        old = await db.get(SessRow, old_id)
+        old.external_session_id = "stale-other-thread"
+        await db.commit()
+
+    manager = client._transport.app.state.session_manager
+    captured: dict[str, str] = {}
+
+    async def _fake_create_session(**kwargs):
+        captured["resume_from"] = kwargs["resume_from"]
+        async with sm() as db:
+            fresh = SessRow(
+                cwd=kwargs["cwd"],
+                type=SessionType.INTERACTIVE,
+                status=SessionStatus.RUNNING,
+                agent=kwargs["agent"],
+                external_session_id=kwargs["resume_from"],
+            )
+            db.add(fresh)
+            await db.commit()
+            await db.refresh(fresh)
+            return fresh
+
+    monkeypatch.setattr(manager, "create_session", _fake_create_session)
+    response = await client.post(f"/api/sessions/{old_id}/resume")
+    assert response.status_code == 200, response.text
+    assert captured["resume_from"] == "real-rollout-thread"
+    async with sm() as db:
+        repaired = await db.get(SessRow, old_id)
+        assert repaired.external_session_id == "real-rollout-thread"
+        assert repaired.superseded_by == response.json()["id"]
+
+
+async def test_manual_codex_bind_updates_id_and_rollout_together(api_client):
+    client, sm, _projects_dir = api_client
+    from csm.config import settings
+
+    source_id = await _plant_codex_session(
+        sm,
+        settings.codex_sessions_dir,
+        cwd="/tmp",
+        external_session_id="source-thread",
+        calls=[],
+    )
+    target_id = await _plant_codex_session(
+        sm,
+        settings.codex_sessions_dir,
+        cwd="/tmp",
+        external_session_id="target-thread",
+        calls=[],
+    )
+    async with sm() as db:
+        target = await db.get(SessRow, target_id)
+        target_rollout = target.rollout_path
+
+    response = await client.post(
+        f"/api/sessions/{source_id}/bind",
+        json={"external_session_id": "target-thread"},
+    )
+    assert response.status_code == 200, response.text
+    async with sm() as db:
+        rebound = await db.get(SessRow, source_id)
+        assert rebound.external_session_id == "target-thread"
+        assert rebound.rollout_path == target_rollout
 
 
 async def test_diff_returns_ordered_edits_for_one_file(api_client):

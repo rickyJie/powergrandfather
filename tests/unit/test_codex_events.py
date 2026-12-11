@@ -419,10 +419,9 @@ def test_world_state_yields_nothing():
     assert list(derive_codex_events(r)) == []
 
 
-def test_task_started_yields_nothing_for_now():
-    """task_started is intentionally not surfaced yet — see codex_events.py."""
+def test_task_started_opens_turn():
     r = _rec({"type": "event_msg", "payload": {"type": "task_started"}})
-    assert list(derive_codex_events(r)) == []
+    assert [e.type for e in derive_codex_events(r)] == [EventType.SESSION_TURN_STARTED]
 
 
 def test_unknown_top_type_yields_nothing():

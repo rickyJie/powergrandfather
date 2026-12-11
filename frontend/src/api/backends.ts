@@ -9,6 +9,17 @@ export interface BackendStatus {
   usable: boolean
 }
 
+export interface RuntimeProfile {
+  schema_version: number
+  id: string
+  label: string
+  control: 'pty' | 'acp' | 'ndjson'
+  events: 'artifact' | 'acp' | 'ndjson' | 'none'
+  command: string[]
+  features: string[]
+  recommended: boolean
+}
+
 // ---- Schema-driven UI (M9.1) ----------------------------------------------
 // Each adapter declares `flags_schema` — a list of these. The frontend's
 // generic <AdapterFlagsPanel> renders each entry by its `kind` discriminator
@@ -54,6 +65,7 @@ export interface Backend {
   status: BackendStatus
   default_argv: string     // pre-populated in New Session dialog when selected
   flags_schema: FlagDescriptor[]
+  runtime_profiles: RuntimeProfile[]
 }
 
 export async function listBackends(): Promise<Backend[]> {

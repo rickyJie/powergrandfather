@@ -10,6 +10,7 @@ import select
 import signal
 import time
 from pathlib import Path
+from threading import Lock
 
 from ptyprocess import PtyProcess  # type: ignore
 
@@ -33,18 +34,44 @@ class PtyHandle:
 
     def __init__(self, proc: PtyProcess):
         self._proc = proc
+        # Set the moment terminate() begins. Once terminating, fileno() must
+        # never hand out the stored fd number again: PtyProcess.close() only
+        # resets its fd AFTER a full successful teardown, and if it raises
+        # partway (child ignoring SIGKILL, EPERM, ...) the stale number stays
+        # cached. The kernel happily recycles that number — e.g. for the
+        # SQLite csm.db fd — and the keystroke fast path (`os.write(fd, ...)`
+        # in SessionManager) would then inject terminal bytes straight into
+        # the database. That exact interleaving corrupted csm.db twice
+        # (2026-11-07 / 2026-11-21: mouse/SGR escape streams found between
+        # real pages). Returning -1 makes every write path fail cleanly via
+        # OSError instead.
+        self._terminating = False
+        self._fd_lock = Lock()
 
     @property
     def pid(self) -> int:
         return self._proc.pid
 
     def fileno(self) -> int:
-        """Master-side PTY fd. Callers use it with asyncio's selector
-        (`loop.add_reader`) to stream output without holding a thread."""
-        return self._proc.fileno()
+        """Master PTY fd, or -1 once terminating/closed (see __init__ note)."""
+        if self._terminating:
+            return -1
+        try:
+            fd = self._proc.fileno()
+        except Exception:
+            return -1
+        return fd if isinstance(fd, int) and fd >= 0 else -1
 
     def is_alive(self) -> bool:
         return self._proc.isalive()
+
+    def write_nonblocking(self, data: bytes) -> int:
+        """Keep the fd valid from lookup through the nonblocking write."""
+        with self._fd_lock:
+            fd = self.fileno()
+            if fd < 0:
+                raise OSError("PTY is closed")
+            return os.write(fd, data)
 
     def read(self, max_bytes: int = 8192, timeout: float = 0.05) -> bytes:
         """Bounded-wait read up to max_bytes. Returns b'' on timeout or EOF.
@@ -60,9 +87,8 @@ class PtyHandle:
         Gating the read with `select` bounds the block to `timeout` seconds
         so the worker always returns quickly, whether or not data arrived.
         """
-        try:
-            fd = self._proc.fileno()
-        except Exception:
+        fd = self.fileno()
+        if fd < 0:
             return b""
         try:
             r, _, _ = select.select([fd], [], [], timeout)
@@ -93,20 +119,20 @@ class PtyHandle:
         """
         if not isinstance(data, bytes):
             data = bytes(data)
-        try:
-            fd = self._proc.fileno()
-        except Exception:
-            return 0
         total = 0
         deadline = time.monotonic() + 5.0
         while total < len(data):
             try:
-                n = os.write(fd, data[total:])
+                n = self.write_nonblocking(data[total:])
             except BlockingIOError:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                fd = self.fileno()
+                if remaining <= 0 or fd < 0:
                     return total
-                _, w, _ = select.select([], [fd], [], remaining)
+                try:
+                    _, w, _ = select.select([], [fd], [], remaining)
+                except (OSError, ValueError):
+                    return total
                 if not w:
                     return total
                 continue
@@ -123,6 +149,20 @@ class PtyHandle:
         except Exception:
             pass
 
+    def redraw(self, rows: int, cols: int) -> None:
+        """Force a TUI repaint after a cold replay, then restore its size.
+
+        Linux does not send SIGWINCH for an unchanged winsize. Leave a real
+        size change long enough for debounced TUI resize handlers to run.
+        Restore here, rather than in a browser timer, so detach cannot strand
+        the process at the temporary dimensions. Callers serialize resizes.
+        """
+        try:
+            self._proc.setwinsize(rows, cols - 1 if cols > 1 else 2)
+            time.sleep(0.15)
+        finally:
+            self._proc.setwinsize(rows, cols)
+
     def terminate(self, graceful: bool = True, grace_sec: int = 5) -> int | None:
         """Send SIGINT, wait, then SIGTERM, wait, then SIGKILL. Returns exit code.
 
@@ -131,6 +171,10 @@ class PtyHandle:
         - killed by signal (e.g. SIGINT / SIGTERM / SIGKILL) → -SIGNUM (POSIX shell convention)
         - still alive after the full ladder → None (should not happen with SIGKILL)
         """
+        # Flip BEFORE any teardown step: from this point on the fd number is
+        # unsafe to hand out (see __init__ note on fd recycling).
+        with self._fd_lock:
+            self._terminating = True
         if not self._proc.isalive():
             return self._resolve_exit_code()
         try:

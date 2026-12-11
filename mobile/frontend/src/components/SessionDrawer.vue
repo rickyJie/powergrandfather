@@ -9,6 +9,7 @@ import { useUiStore, haptic } from "@/stores/ui";
 import { sessionsApi, type SessionRow } from "@/api/sessions";
 import NewSessionModal from "@/components/NewSessionModal.vue";
 import UsageCard from "@/components/UsageCard.vue";
+import ResourceSummary from "@/components/ResourceSummary.vue";
 import { displaySessionTitle } from "@/lib/sessionTitle";
 
 // Session list, rendered as the slide-in drawer of the chat-first shell.
@@ -74,6 +75,34 @@ const historyRows = computed<SessionRow[]>(() =>
         matchesSearch(s)
     )
     .sort(byRecent)
+);
+
+/**
+ * The handful of most recently closed sessions, shown without being asked.
+ *
+ * Deliberately NOT derived from `store.items`: the live refresh asks the
+ * server only for live rows, so a closed session is never in that list. These
+ * come from their own small query and keep the SERVER's `ended_at` order —
+ * re-sorting here would be wrong, since an orphaned row can have no
+ * `ended_at` at all and `byRecent` would scatter exactly those.
+ *
+ * Hidden once History is expanded: the same rows are in that list, and
+ * showing both is just the same session twice under two headings.
+ */
+const recentClosedRows = computed<SessionRow[]>(() =>
+  showHistory.value
+    ? []
+    : store.recentClosedItems.filter(
+        (s) =>
+          s.type !== "chat_agent" &&
+          notSuperseded(s) &&
+          // The query already asks for terminal states only. Re-checking here
+          // costs nothing and keeps the heading true of its contents: these
+          // rows also receive WS pushes, and a section labelled "closed" that
+          // can show a live row is a worse lie than a missing row.
+          !LIVE.has(s.status) &&
+          matchesSearch(s),
+      ),
 );
 
 function dotClass(s: SessionRow): string {
@@ -192,6 +221,10 @@ function onCreated(sid: string) {
 // Live updates now arrive on `/api/sessions/events` (App.vue owns the socket).
 onMounted(() => {
   if (!store.items.length) store.refresh();
+  // Its own request, not part of `refresh()`: the live list is the thing the
+  // error banner and the loading state are about, and a convenience section
+  // must not be able to fail either of them.
+  if (!store.recentClosed.length) store.loadRecentClosed();
 });
 
 /**
@@ -220,7 +253,11 @@ async function doRefresh() {
   // differently — `sessions.refresh()` records `store.error` and resolves,
   // `notifications.refresh()` rejects — and one failing must not skip the
   // other or leave `refreshing` stuck true.
-  await Promise.allSettled([store.refresh(), notifStore.refresh()]);
+  await Promise.allSettled([
+    store.refresh(),
+    store.loadRecentClosed(),
+    notifStore.refresh(),
+  ]);
   refreshing.value = false;
   // Only the session list is worth interrupting for: it's what was asked
   // for. Stale badges after a partial failure correct themselves on the next
@@ -263,6 +300,13 @@ async function toggleHistory() {
          outranks "which session do I open" — and because the drawer is the
          one surface you pass through on every session switch. -->
     <UsageCard />
+
+    <!-- Cluster resources, below the plan quota for the same reason it sits
+         above the list. `active` is load-bearing: the drawer lives inside a
+         van-popup that stays MOUNTED once opened (useLazyRender + no
+         destroyOnClose), so `onMounted` fires once per app launch and a
+         self-started poll would keep running behind a closed drawer. -->
+    <ResourceSummary :active="ui.drawerOpen" />
 
     <div class="filters">
       <van-search v-model="search" placeholder="Search title / cwd / agent" />
@@ -323,6 +367,39 @@ async function toggleHistory() {
               </div>
             </template>
           </van-swipe-cell>
+
+          <!-- Recently closed: the last few, always visible. "What was I just
+               doing" is the common reason to reopen an ended session, and it
+               used to cost expanding History — which fetches 100 rows over
+               the tunnel to show the two you wanted. -->
+          <template v-if="recentClosedRows.length">
+            <div class="sec-label">Recently closed</div>
+            <van-swipe-cell v-for="row in recentClosedRows" :key="`rc-${row.id}`">
+              <div class="row is-history" @click="open(row)">
+                <span class="dot" :class="dotClass(row)" />
+                <div class="row-body">
+                  <div class="row-top">
+                    <span class="row-title" :title="fullTitle(row)">
+                      {{ visibleTitle(row) }}
+                    </span>
+                    <span class="row-time">{{ relTime(row.ended_at || row.last_activity_ts) }}</span>
+                  </div>
+                  <div class="row-sub">
+                    <span v-if="preview(row)" class="prev">{{ preview(row) }}</span>
+                    <span v-else class="cwd mono">{{ row.cwd }}</span>
+                  </div>
+                </div>
+                <span v-if="unread(row) > 0" class="badge">{{ unread(row) }}</span>
+              </div>
+              <template #right>
+                <div class="swipe-actions">
+                  <button class="sw archive" @click.stop="swipeArchive(row)">
+                    {{ row.archived_at ? "Unarch" : "Archive" }}
+                  </button>
+                </div>
+              </template>
+            </van-swipe-cell>
+          </template>
 
           <!-- History: ended / archived sessions, collapsed by default. -->
           <button
@@ -470,6 +547,18 @@ async function toggleHistory() {
   border: none;
   border-top: 1px solid var(--outline-soft);
   background: transparent;
+  font-size: var(--fs-label);
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+/* Same typography as `.sec-toggle` but inert — this section has nothing to
+   expand, so a button affordance would promise an interaction it lacks. */
+.sec-label {
+  padding: 12px 16px 4px;
+  margin-top: 6px;
+  border-top: 1px solid var(--outline-soft);
   font-size: var(--fs-label);
   font-weight: 700;
   letter-spacing: 0.6px;

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { apiErrorMessage } from '../lib/apiError'
+import { resolveQuotaAgent } from '../lib/quotaAgent'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts/core'
 import { BarChart, LineChart } from 'echarts/charts'
@@ -112,8 +113,10 @@ const chartItems = ref<any[]>([])
 const loading = ref(false)
 const loadErr = ref('')
 
-// /usage live probe card state.
-const usageLive = ref<any>(null)  // {latest: {...}, interval_min: 30}
+// /usage live probe card state, KEYED BY AGENT. A late response for the
+// agent you just switched away from lands in its own slot instead of
+// overwriting the one you are looking at, so no epoch guard is needed.
+const usageByAgent = ref<Record<string, any>>({})  // agent -> {latest, interval_min}
 const periodDelta = ref<any>(null)   // current WIN vs prior same-length WIN
 // Label used in the delta badge tooltip and small text — follows `win`.
 const deltaWindowLabel = computed(() => WIN[win.value].label)
@@ -156,22 +159,53 @@ function _formatTier(t: string | null | undefined): string | null {
   // Title-case each whitespace-separated token; digits stay as-is.
   return cleaned.replace(/\b([a-z])/g, (m) => m.toUpperCase())
 }
-// Which agent's usage snapshot should we fetch + render?
-//   - scope=claude / null (all agents) → claude snapshot (session% + week%)
-//   - scope=codex                       → codex snapshot (week% only)
-//   - future adapter with no probe      → no panel (placeholder shown)
-const probeAgent = computed<'claude' | 'codex' | null>(() => {
-  const s = effectiveAgentScope.value
-  if (s === 'codex') return 'codex'
-  if (s === null || s === 'claude') return 'claude'
-  return null
-})
+// Agents that have a quota probe. Deliberately a list rather than something
+// derived from adapter capabilities: each probe is a bespoke TUI scrape
+// (`claude /usage`, `codex /status`), so a newly-registered CLI does not get
+// one by existing.
+const PROBE_AGENTS = ['claude', 'codex']
+const usageAgents = computed(() =>
+  backendsStore.items
+    .filter((b: { name: string }) => PROBE_AGENTS.includes(b.name))
+    .map((b: { name: string }) => b.name),
+)
+
+// Which agent's quota does the card show? The page's Agent scope, and nothing
+// else — see `lib/quotaAgent.ts` for why that is one control rather than two,
+// and for the three reasons the panel can be absent.
+const quotaAgent = computed(() =>
+  resolveQuotaAgent(effectiveAgentScope.value, usageAgents.value),
+)
+const probeAgent = computed<string | null>(() => quotaAgent.value.agent)
 const showUsagePanel = computed(() => probeAgent.value !== null)
-// Toggle the session-bar row on/off. Codex has no 5h window; the /status
-// pane only reports weekly. Read from the snapshot (not the scope) so a
-// stale prior-scope snapshot doesn't render the wrong layout.
+const usageNaReason = computed(() => quotaAgent.value.reason)
+const usageLive = computed<any>(() => {
+  const a = probeAgent.value
+  return a ? (usageByAgent.value[a] ?? null) : null
+})
+async function loadUsageLive(agent: string | null) {
+  if (!agent) return
+  try {
+    const d = await tokensApi.usageLive(agent)
+    usageByAgent.value = { ...usageByAgent.value, [agent]: d }
+  } catch { /* keep whatever that agent last had rather than blanking it */ }
+}
+// Read from the snapshot (not the scope) so a stale prior-scope snapshot
+// doesn't render the wrong layout.
 const isCodexUsage = computed(() =>
   usageLive.value?.latest?.agent === 'codex',
+)
+// Whether to draw the 5-hour row.
+//
+// This used to be `!isCodexUsage`, on the strength of "codex has no 5h
+// window" — true when the probe was written, false since: codex 0.145.0
+// renders a `5h limit:` line and the probe reads it. Driven off the DATA
+// now, because an older codex still has no such line and an empty bar
+// claiming a window that does not exist is worse than no bar. Claude keeps
+// its row unconditionally: a null there means the parse missed, which the
+// "—" says out loud.
+const hasSessionWindow = computed(() =>
+  !isCodexUsage.value || usageLive.value?.latest?.session_pct != null,
 )
 
 // Header: "{Agent} {Tier} usage" — e.g. "Claude Max 5x usage" or
@@ -180,7 +214,10 @@ const isCodexUsage = computed(() =>
 // coherent with the numbers being shown.
 const usageLabel = computed(() => {
   const agentName = isCodexUsage.value ? 'Codex' : 'Claude'
-  const tier = _formatTier(usageLive.value?.latest?.tier)
+  let tier = _formatTier(usageLive.value?.latest?.tier)
+  // Claude's tier string names the agent itself (`default_claude_max_5x`),
+  // which read as "Claude Claude Max 5x usage".
+  if (tier?.startsWith(`${agentName} `)) tier = tier.slice(agentName.length + 1)
   return tier ? `${agentName} ${tier} usage` : `${agentName} plan usage`
 })
 
@@ -188,8 +225,9 @@ const usageStatus = computed(() => {
   const l = usageLive.value?.latest
   if (!l) return { kind: 'none' as const }
   if (l.error) return { kind: 'error' as const, msg: String(l.error) }
-  // "No values" = probe finished but parse whiffed. Codex has no session
-  // window, so week_pct alone is the load-bearing signal for both agents.
+  // "No values" = probe finished but parse whiffed. The weekly window is the
+  // load-bearing one for both agents; a codex old enough to lack a 5h line
+  // is not a broken probe.
   const missing = l.agent === 'codex'
     ? l.week_pct == null
     : (l.session_pct == null && l.week_pct == null)
@@ -366,7 +404,9 @@ async function refresh() {
     const fWithoutModelFilter: Record<string, unknown> | undefined = f
       ? Object.fromEntries(Object.entries(f).filter(([k]) => k !== 'model'))
       : undefined
-    const [c, p, m, s, sess, h, tools, sp, ul, pd, dr] = await Promise.all([
+    // The quota card is not part of this window's data — it has its own
+    // agent and its own keyed store, and `watch(probeAgent)` keeps it fresh.
+    const [c, p, m, s, sess, h, tools, sp, pd, dr] = await Promise.all([
       tokensApi.current(hours, f),
       tokensApi.top('project', hours, 8, projectSortKey(), f),
       tokensApi.top('model', hours, 6, 'total_tokens', fWithoutModelFilter),
@@ -375,13 +415,9 @@ async function refresh() {
       tokensApi.history(hours, granularity, f),
       tokensApi.toolsTop(hours, 20, toolSort.value, f).catch(() => ({ items: [] })),
       tokensApi.spikeTurns(hours, 15, f).catch(() => ({ items: [] })),
-      // M14: fetch the snapshot matching the current agent scope so
-      // codex-scoped view shows codex numbers instead of claude's.
-      tokensApi.usageLive(probeAgent.value ?? 'claude').catch(() => null),
       tokensApi.periodDelta(WIN[win.value].hours, f).catch(() => null),
       tokensApi.dataRange(f).catch(() => null),
     ])
-    usageLive.value = ul
     periodDelta.value = pd
     dataRange.value = dr
     current.value = c
@@ -608,15 +644,21 @@ function closeSessionDetail() {
 
 async function refreshUsageLive() {
   if (usageRefreshing.value) return
+  const agent = probeAgent.value
+  if (!agent) return
   usageRefreshing.value = true
   usageErr.value = ''
   try {
-    // M14: refresh the probe for the currently-scoped agent.
-    const r = await tokensApi.usageLiveRefresh(probeAgent.value ?? 'claude')
-    // API returns {ok, latest}; usageLive holds {latest, interval_min}
-    usageLive.value = {
-      latest: r.latest,
-      interval_min: usageLive.value?.interval_min ?? 30,
+    const r = await tokensApi.usageLiveRefresh(agent)
+    // API returns {ok, latest}; the store holds {latest, interval_min}.
+    // Keyed on the agent this probe was FOR, not on whichever is selected
+    // when it returns — a 30s probe outlives a click on the other tab.
+    usageByAgent.value = {
+      ...usageByAgent.value,
+      [agent]: {
+        latest: r.latest,
+        interval_min: usageByAgent.value[agent]?.interval_min ?? 30,
+      },
     }
   } catch (e) {
     usageErr.value = apiErrorMessage(e)
@@ -678,6 +720,11 @@ onMounted(async () => {
 })
 // Re-fetch when the user picks a different agent scope.
 watch(effectiveAgentScope, () => { refresh() })
+// The quota card follows the scope, so watch the DERIVED agent rather than the
+// scope itself: it also covers the backends store resolving from empty on
+// first load, and it does not re-probe when the scope moves between two
+// agents that both have no probe. `immediate` fires with null then, a no-op.
+watch(probeAgent, (a) => { loadUsageLive(a) }, { immediate: true })
 onBeforeUnmount(() => {
   document.removeEventListener('click', onDocClick)
   resizeObs?.disconnect()
@@ -829,13 +876,12 @@ onBeforeUnmount(() => {
           </div>
 
           <!--
-            Plan-usage panel is claude-specific — the backend probe shells
-            `claude /usage` and parses the pane. Shown only when the
-            currently-viewed Agent scope includes claude (i.e. either
-            explicit `claude` OR the "All agents" combined view).
-            For codex / gemini / any non-claude scope, render a small
-            placeholder card so the user knows the panel is not missing
-            due to a bug — it's simply not applicable.
+            The quota panel needs an agent whose CLI has a probe — the
+            backend probes Claude `/usage` or Codex's structured quota API,
+            so an adapter without one has nothing to show. The card
+            follows the page's Agent scope, so this placeholder stands in
+            whenever that scope names no single readable account. Say WHICH
+            of the three reasons it is: "no quota" reads as a broken card.
           -->
           <div v-if="!showUsagePanel" class="panel usage-na-panel">
             <div class="ul-head">
@@ -849,9 +895,22 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div class="ul-empty">
-              Plan-quota tracking is Claude-specific. Switch the
-              <em>Agent scope</em> above to <strong>Claude Code</strong>
-              (or <strong>All agents</strong>) to see your Claude plan usage.
+              <template v-if="usageNaReason === 'none-installed'">
+                Plan-quota tracking needs a CLI with a usage probe —
+                <strong>Claude Code</strong> or <strong>Codex CLI</strong>.
+                Neither is installed, so there is no quota to read.
+              </template>
+              <template v-else-if="usageNaReason === 'all-scope'">
+                Plan quota belongs to one account, so
+                <strong>All agents</strong> has no single answer.
+                Pick {{ usageAgents.join(' or ') }} in
+                <em>Agent scope</em> above to see it.
+              </template>
+              <template v-else>
+                <strong>{{ effectiveAgentScope }}</strong> has no usage probe —
+                only {{ usageAgents.join(' and ') }} expose one. Switch
+                <em>Agent scope</em> above to read a quota.
+              </template>
             </div>
           </div>
           <div v-else class="panel usage-live-panel">
@@ -874,7 +933,7 @@ onBeforeUnmount(() => {
                 <button @click="refreshUsageLive" :disabled="usageRefreshing"
                         :title="usageRefreshing
                           ? 'probe in progress (~10-30s)'
-                          : `run ${isCodexUsage ? 'codex /status' : 'claude /usage'} now`">
+                          : `probe ${isCodexUsage ? 'Codex' : 'Claude /usage'} quota now`">
                   {{ usageRefreshing ? '…' : '↻' }}
                 </button>
               </div>
@@ -898,12 +957,13 @@ onBeforeUnmount(() => {
             </div>
 
             <!--
-              Shared bar layout for both agents. Claude has both a 5h
-              session window and a weekly window; codex only has weekly
-              (parsed from /status), so the session bar is hidden.
+              Shared bar layout for both agents: a 5h session window and a
+              weekly one. Codex plans may expose the former too, so the row is
+              no longer claude-only — see
+              `hasSessionWindow` for why it is keyed on the value.
             -->
             <div v-else class="ul-grid">
-              <div v-if="!isCodexUsage" class="ul-bar-block">
+              <div v-if="hasSessionWindow" class="ul-bar-block">
                 <div class="ul-bar-label">
                   <span>5-hour session</span>
                   <span class="ul-pct" :class="pctClass(usageLive.latest.session_pct)">
@@ -1334,7 +1394,8 @@ onBeforeUnmount(() => {
 .usage-na-panel .ul-empty strong { color: var(--ink); }
 .ul-head {
   display: flex; justify-content: space-between; align-items: center;
-  gap: 8px; margin-bottom: 12px;
+  /* Still wraps: a long tier tag can push the actions past a narrow hero cell. */
+  gap: 8px 10px; margin-bottom: 12px; flex-wrap: wrap;
 }
 .ul-head-main { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .ul-tier {

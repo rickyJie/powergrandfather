@@ -17,8 +17,6 @@ Contract:
           `allow_dangerous=True` (mirrors user policy of
           --dangerously-skip-permissions for claude — CSM is the single
           source of truth for permission decisions).
-        * `-c model_reasoning_effort="xhigh"` unless the caller already
-          supplied an explicit reasoning-effort config override.
         * `--csm-no-trust-workspace` STRIPPED (CSM-only marker) and
           surfaced as `CodexArgvResult.trust_workspace=False`. Negative on
           purpose: trust defaults ON so clients that never send argv (the
@@ -136,21 +134,6 @@ def build_codex_argv(
 
     if extra_args:
         argv = argv + list(extra_args)
-
-    # Codex has no dedicated reasoning-effort CLI flag; the supported
-    # command-line form is a config override. Preserve an explicit caller
-    # choice (including `--config=...`) and otherwise start at xhigh.
-    has_reasoning_effort = any(
-        (
-            arg in {"-c", "--config"}
-            and i + 1 < len(argv)
-            and argv[i + 1].split("=", 1)[0] == "model_reasoning_effort"
-        )
-        or arg.startswith("--config=model_reasoning_effort=")
-        for i, arg in enumerate(argv)
-    )
-    if not has_reasoning_effort:
-        argv = argv + ["-c", 'model_reasoning_effort="xhigh"']
 
     if resume_from:
         argv.append(resume_from)

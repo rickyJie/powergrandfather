@@ -8,7 +8,9 @@ import os
 import secrets
 import shlex
 from contextlib import asynccontextmanager
+from pathlib import PurePosixPath
 from typing import Any, NamedTuple
+from urllib.parse import parse_qs, unquote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -32,13 +34,18 @@ from csm.api.files import router as files_router
 from csm.api.fs import router as fs_router
 from csm.api.hooks import router as hooks_router
 from csm.api.lark_settings import router as lark_settings_router
+from csm.api.memory import router as memory_router
 from csm.api.metrics import router as metrics_router
 from csm.api.missions import router as missions_router
 from csm.api.notifications import router as notifications_router
+from csm.api.oss_preview import OSS_CONTENT_PREFIX
+from csm.api.oss_preview import router as oss_preview_router
+from csm.api.oss_reader import router as oss_reader_router
 from csm.api.preferences import router as preferences_router
 from csm.api.pricing import router as pricing_router
 from csm.api.projects import router as projects_router
 from csm.api.proxy_env import router as proxy_env_router
+from csm.api.resource_monitor import router as resource_monitor_router
 from csm.api.session_clis import router as session_clis_router
 from csm.api.session_projects import router as session_projects_router
 from csm.api.sessions import router as sessions_router
@@ -49,6 +56,7 @@ from csm.api.worktime import router as worktime_router
 from csm.backends import AdapterRegistry, build_default_registry
 from csm.config import settings
 from csm.core.assistant_text_backfill import backfill_last_assistant_msg
+from csm.core.db_guard import DbGuardWorker
 from csm.core.event_stream import EventStream
 from csm.core.notification_bus import NotificationBus
 from csm.core.single_instance import DbInstanceLock
@@ -57,6 +65,8 @@ from csm.modules.agent.agent_store import AgentStore
 from csm.modules.agent.conversation import AgentConversationManager
 from csm.modules.automation.runner import AutomationRunner
 from csm.modules.automation.scheduler import AutomationScheduler
+from csm.modules.memory.writer import MemoryWriter
+from csm.modules.session_manager.bg_jobs import BgJobMonitor
 from csm.modules.session_manager.manager import SessionManager
 from csm.modules.session_manager.watcher import SessionWatcher
 from csm.modules.supervisor.agent import SupervisorAgent
@@ -76,6 +86,7 @@ from csm.modules.workflow.authoring import ClarificationCache
 from csm.modules.workflow.loader import WorkflowLoader
 from csm.modules.workflow.orchestrator import WorkflowOrchestrator
 from csm.modules.worktime import HeartbeatManager, WorktimeService, WorktimeTracker
+from csm.runtime.store import ConversationStore
 
 # Bump the `csm.*` logger tree to INFO so the observability lines added
 # for Finding-6 (EventStream watchdog tick, SESSION_IDLE dispatch, hook
@@ -116,6 +127,7 @@ class Subsystems(NamedTuple):
     inapp_sink: InAppSink
     session_sink: WsFanout
     session_watcher: SessionWatcher
+    bg_job_monitor: BgJobMonitor
     lark_sink: LarkSink
     notification_bus: NotificationBus
     agent_store: AgentStore
@@ -133,12 +145,14 @@ class Subsystems(NamedTuple):
     # nothing else reads it, so carrying it here only created a field that
     # never reached app.state.
     usage_scheduler: UsageScheduler
+    db_guard_worker: DbGuardWorker
     sync_service: SyncService
     drift_poller: DriftPoller
     # sync v2 agent-driven (Phase 5 lifespan integration)
     sync_agent: SyncAgent
     sync_orchestrator: SyncOrchestrator
     sync_scheduler: SyncTickScheduler
+    memory_writer: MemoryWriter
     # worktime (header top-right widget)
     worktime_service: WorktimeService
     worktime_tracker: WorktimeTracker
@@ -288,7 +302,11 @@ async def _build_sync_stack(
     )
     await _replay_pending_fanout_ledger(sync_orchestrator)
 
-    sync_scheduler = SyncTickScheduler(orchestrator=sync_orchestrator, sessionmaker=sm)
+    # Memory fanout rides the sync tick (see SyncTickScheduler.__init__).
+    memory_writer = MemoryWriter(sessionmaker=sm, adapter_registry=adapter_registry)
+    sync_scheduler = SyncTickScheduler(
+        orchestrator=sync_orchestrator, sessionmaker=sm, memory_writer=memory_writer,
+    )
     await sync_scheduler.start()
     return {
         "sync_service": sync_service,
@@ -296,6 +314,7 @@ async def _build_sync_stack(
         "sync_agent": sync_agent_v2,
         "sync_orchestrator": sync_orchestrator,
         "sync_scheduler": sync_scheduler,
+        "memory_writer": memory_writer,
     }
 
 
@@ -393,6 +412,7 @@ async def _build_subsystems(app: FastAPI) -> Subsystems:
     )
     for _w in _proxy_resolve.warnings:
         logging.getLogger(__name__).info("proxy env: %s", _w)
+    conversation_store = ConversationStore(sm)
     session_manager = SessionManager(
         sessionmaker=sm,
         event_stream=event_stream,
@@ -402,6 +422,7 @@ async def _build_subsystems(app: FastAPI) -> Subsystems:
         hooks_base_url=_hooks_base,
         adapter_registry=adapter_registry,
         proxy_env=_proxy_resolve.env,
+        conversation_store=conversation_store,
     )
     # Stash the resolve metadata on app.state so /api/settings/proxy-env
     # can render provenance (sniffed vs file, warnings) without re-running
@@ -458,6 +479,12 @@ async def _build_subsystems(app: FastAPI) -> Subsystems:
         tick_interval_sec=settings.session_watch_interval_sec,
     )
     await session_watcher.start()
+    # A backgrounded claude runs under the Claude daemon, out of reach of our
+    # hooks and transcript binding — see modules/session_manager/bg_jobs.py.
+    bg_job_monitor = BgJobMonitor(
+        sessionmaker=sm, tick_interval_sec=settings.bg_job_watch_interval_sec
+    )
+    await bg_job_monitor.start()
     # LarkSink reads the singleton `lark_settings` row on every send();
     # UI edits via PUT /api/settings/lark take effect without restart.
     # `send()` self-skips when the row is missing / disabled / has no
@@ -561,6 +588,14 @@ async def _build_subsystems(app: FastAPI) -> Subsystems:
     )
     usage_scheduler.start()
 
+    # ---- F8: automatic csm.db backups + corruption self-heal ----
+    # Online backup shortly after boot and daily thereafter (see
+    # csm.core.db_guard). The start scripts' preflight restores from these
+    # when the header is corrupted, so a restart self-heals instead of
+    # dying on `file is not a database` (2026-11 incidents).
+    db_guard_worker = DbGuardWorker()
+    await db_guard_worker.start()
+
     sync_stack = await _build_sync_stack(
         sm, adapter_registry, session_manager, event_stream,
     )
@@ -579,6 +614,7 @@ async def _build_subsystems(app: FastAPI) -> Subsystems:
         inapp_sink=inapp_sink,
         session_sink=session_sink,
         session_watcher=session_watcher,
+        bg_job_monitor=bg_job_monitor,
         lark_sink=lark_sink,
         notification_bus=notif_bus,
         agent_store=agent_store,
@@ -593,6 +629,7 @@ async def _build_subsystems(app: FastAPI) -> Subsystems:
         supervisor_agent=supervisor,
         rollup_worker=rollup_worker,
         usage_scheduler=usage_scheduler,
+        db_guard_worker=db_guard_worker,
         **sync_stack,
         **worktime_stack,
     )
@@ -605,6 +642,7 @@ def _wire_state(app: FastAPI, subs: Subsystems) -> None:
     # the module-level singleton directly — makes it swappable for tests
     # without global monkey-patching.
     app.state.sessionmaker = subs.sessionmaker
+    app.state.conversation_store = subs.session_manager.conversation_store
     app.state.adapter_registry = subs.adapter_registry
     app.state.event_stream = subs.event_stream
     app.state.session_manager = subs.session_manager
@@ -616,6 +654,7 @@ def _wire_state(app: FastAPI, subs: Subsystems) -> None:
     app.state.inapp_sink = subs.inapp_sink
     app.state.session_sink = subs.session_sink
     app.state.session_watcher = subs.session_watcher
+    app.state.bg_job_monitor = subs.bg_job_monitor
     app.state.lark_sink = subs.lark_sink
     app.state.notification_bus = subs.notification_bus
     app.state.agent_store = subs.agent_store
@@ -630,12 +669,14 @@ def _wire_state(app: FastAPI, subs: Subsystems) -> None:
     app.state.supervisor_agent = subs.supervisor_agent
     app.state.rollup_worker = subs.rollup_worker
     app.state.usage_scheduler = subs.usage_scheduler
+    app.state.db_guard_worker = subs.db_guard_worker
     app.state.sync_service = subs.sync_service
     app.state.drift_poller = subs.drift_poller
     # sync v2 agent-driven
     app.state.sync_agent = subs.sync_agent
     app.state.sync_orchestrator = subs.sync_orchestrator
     app.state.sync_scheduler = subs.sync_scheduler
+    app.state.memory_writer = subs.memory_writer
     # worktime
     app.state.worktime_service = subs.worktime_service
     app.state.worktime_tracker = subs.worktime_tracker
@@ -737,9 +778,11 @@ async def lifespan(app: FastAPI):
     await subs.supervisor_agent.stop()
     await subs.orchestrator.stop()
     await subs.rollup_worker.stop()
+    await subs.db_guard_worker.stop()
     await subs.automation_scheduler.stop()
     await subs.automation_runner.stop()
     await subs.notification_bus.stop()
+    await subs.bg_job_monitor.stop()
     await subs.session_watcher.stop()
     await subs.agent_alert_evaluator.stop()
     await subs.budget_evaluator.stop()
@@ -756,9 +799,75 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="PowerGrandFather - Claude Session Manager",
-    version="0.10.2",
+    version="0.13.0",
     lifespan=lifespan,
 )
+
+
+# Formats whose bytes are already compressed. gzip over these buys a few
+# percent at most and costs a full re-encode of the payload.
+_OPAQUE_EXTS = frozenset({
+    ".pdf",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".avif", ".heic",
+    ".mp4", ".webm", ".mov", ".mkv", ".mp3", ".m4a", ".ogg", ".opus", ".flac",
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".zst",
+    ".woff", ".woff2", ".jar", ".whl", ".apk", ".parquet",
+})
+
+
+class SkipCompressionForOpaqueFiles:
+    """Drop `Accept-Encoding` for raw file bytes that gzip cannot help.
+
+    The saving is not the point; the `Content-Length` is. Compressing a
+    response makes Starlette switch to `Transfer-Encoding: chunked` and drop
+    the length — and **pdf.js will not issue range requests without one**. So
+    a 46 MB paper, opened on the phone, came down as a single unbounded
+    stream: the first page rendered in 2 s and then the remaining ~45 MB kept
+    pulling, saturating the SSH tunnel. Every other poll behind it timed out,
+    which is the "network error" storm that follows opening a PDF — made
+    sharper by the 2 s poll timeout, which is correct for a poll and merciless
+    while one connection is hogging the link.
+
+    With the length preserved, pdf.js fetches by range and a 46 MB document
+    costs a few hundred KB to read.
+
+    Implemented as a pure-ASGI wrapper rather than `BaseHTTPMiddleware`: the
+    latter re-emits the response as a stream and drops `Content-Length`, which
+    is the very thing this exists to protect (and is already documented below
+    as what made `minimum_size` dead). This one only edits the REQUEST.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and _serves_opaque_bytes(scope):
+            scope = dict(scope)
+            scope["headers"] = [
+                (k, v) for k, v in scope["headers"] if k != b"accept-encoding"
+            ]
+        await self.app(scope, receive, send)
+
+
+def _serves_opaque_bytes(scope) -> bool:
+    """True when this request is for raw bytes of an already-compressed file.
+
+    Decided from the URL, because the content type is not known until the
+    response — by which point `Accept-Encoding` has been read. Only the two
+    routes that serve file bytes verbatim are considered; `/preview` renders
+    HTML and should stay compressed, as should a text file fetched through
+    `/inline`, where a multi-megabyte data-viz dump is exactly the case gzip
+    was added for.
+    """
+    path = scope.get("path", "")
+    if path.startswith("/api/files/raw"):
+        raw_qs = scope.get("query_string", b"").decode("latin-1")
+        name = parse_qs(raw_qs).get("path", [""])[0]
+    elif path.startswith(("/api/files/inline/", OSS_CONTENT_PREFIX)):
+        name = path
+    else:
+        return False
+    return PurePosixPath(unquote(name)).suffix.lower() in _OPAQUE_EXTS
 
 
 class RequireClientHeaderMiddleware(BaseHTTPMiddleware):
@@ -783,8 +892,24 @@ class RequireClientHeaderMiddleware(BaseHTTPMiddleware):
         "/api/files/preview",
         "/api/files/raw",
         "/api/files/inline/",  # HTML preview iframe + its sibling <video>/<img>/<link>/<script>
+        "/api/files/_pdfjs/",  # vendored pdf.js, imported by the viewer's module script
         "/api/files/oss-redirect",
+        "/api/files/oss/view/",
+        OSS_CONTENT_PREFIX,
+        # OSS reader viewer — same window.open/no-custom-header class as
+        # preview above: GET-only relay of the reader's read-only pages.
+        # The reader's own /open CSP (`frame-ancestors 'none'`) blocks
+        # cross-site framing, so exemption ≠ embeddable exfiltration.
+        "/api/oss-reader/proxy/",
     )
+    # Note on `_pdfjs`: a SUBRESOURCE of an exempt page is not itself exempt.
+    # The PDF viewer shipped broken for exactly this reason — the shell came
+    # back 200 and then its `import` of pdf.min.mjs was refused 400, leaving a
+    # page stuck on "Loading…" with the failure only visible in a console
+    # nobody has on a phone. Every test missed it because both the httpx
+    # client and the browser harness inject the header on every request, which
+    # a real `<script>` / `<img>` / `fetch` from a server-rendered page never
+    # does. If you add a route that a preview page references, add it here too.
     # Suffix match: session-scoped GET endpoints opened via `window.open`
     # (browsers can't attach custom headers on new-tab navigation).
     # `/api/sessions/<sid>/changes/diff-view` — the diff view is a
@@ -794,7 +919,10 @@ class RequireClientHeaderMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         path = request.url.path
         token_bootstrap = False
-        if settings.access_token and not path.startswith("/api/hooks/"):
+        # The OSS content route checks a time-limited, bucket-scoped ticket.
+        # An opaque iframe cannot rely on the PGF cookie for sibling assets.
+        ticketed_oss = request.method == "GET" and path.startswith(OSS_CONTENT_PREFIX)
+        if settings.access_token and not (path.startswith("/api/hooks/") or ticketed_oss):
             query_token = request.query_params.get("token")
             supplied = (
                 request.cookies.get("csm_access_token")
@@ -854,6 +982,10 @@ class RequireClientHeaderMiddleware(BaseHTTPMiddleware):
 # poll got gzipped (verified: it came back `content-encoding: gzip`).
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
+# …but NOT over bytes that are already compressed. Added after GZip so it sits
+# OUTSIDE it and can edit the request before GZip reads `Accept-Encoding`.
+app.add_middleware(SkipCompressionForOpaqueFiles)
+
 app.add_middleware(RequireClientHeaderMiddleware)
 
 app.add_middleware(
@@ -907,19 +1039,23 @@ app.include_router(notifications_router)
 app.include_router(automation_router)
 app.include_router(hooks_router)
 app.include_router(backup_router)
+app.include_router(oss_reader_router)
 app.include_router(fs_router)
 app.include_router(agents_router)
 app.include_router(workflows_router)
 app.include_router(projects_router)
 app.include_router(session_projects_router)
 app.include_router(missions_router)
+app.include_router(memory_router)
 app.include_router(files_router)
+app.include_router(oss_preview_router)
 app.include_router(events_router)
 app.include_router(backends_router)
 app.include_router(session_clis_router)
 app.include_router(preferences_router)
 app.include_router(sync_router)
 app.include_router(proxy_env_router)
+app.include_router(resource_monitor_router)
 app.include_router(lark_settings_router)
 app.include_router(worktime_router)
 
@@ -964,9 +1100,13 @@ async def version() -> dict[str, Any]:
         # Server-side feature gates the SPA needs at boot. `oss_base_url` is
         # empty on every install that has no OSS host — and with it empty
         # `/api/files/oss-redirect` answers 503, so the frontend must not
-        # render `s3://` URIs as links. Ship the bool, not the URL: the host
-        # itself is none of the browser's business.
+        # render `s3://` URIs as links. Ship the bool plus the base URL: with
+        # the OSS reader feature the browser legitimately needs the base to
+        # recognise OSS http(s) links and route them through the same-origin
+        # proxy — and the host is printed in plaintext all over the
+        # transcripts anyway, so withholding it protected nothing.
         "oss_configured": bool(settings.oss_base_url),
+        "oss_base_url": settings.oss_base_url or "",
     }
 
 

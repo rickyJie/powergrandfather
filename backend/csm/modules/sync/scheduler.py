@@ -14,6 +14,9 @@ Between-tick behavior:
   is cheap (single UPDATE, no adapter I/O).
 - If a manual tick is in progress, we just skip this iteration —
   scheduling is best-effort, no queueing.
+- Memory-store fanout rides the same `_should_tick_now()` decision as the
+  agent tick, so one Auto-sync switch and one interval govern both. It
+  runs outside the tick lock (see `_push_memory`).
 """
 
 from __future__ import annotations
@@ -21,12 +24,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from csm.models.sync_agent_run import SyncAgentRun
+from csm.models.sync_common import SyncModule
 from csm.models.sync_config import SyncConfig
 from csm.utils.time import now_utc_naive
 
@@ -45,11 +49,17 @@ class SyncTickScheduler:
         orchestrator: SyncOrchestrator,
         sessionmaker: async_sessionmaker,
         loop_sleep_sec: float = _DEFAULT_LOOP_SLEEP_SEC,
+        memory_writer: Any = None,
     ) -> None:
         self._orch = orchestrator
         self._sm = sessionmaker
         self._loop_sleep_sec = loop_sleep_sec
         self._task: asyncio.Task | None = None
+        # Optional so every existing construction site keeps working and
+        # tests can leave it out. Memory fanout rides this loop rather
+        # than owning a timer: it is one indexed SELECT when idle, and a
+        # second 60s task would just be another thing to start and stop.
+        self._memory_writer = memory_writer
 
     async def start(self) -> None:
         if self._task is None or self._task.done():
@@ -90,6 +100,21 @@ class SyncTickScheduler:
                     )
 
                 fire = await self._should_tick_now()
+
+                # Memory fanout is on the SAME cadence as every other module
+                # (2026-09-23). It used to run every loop iteration on the
+                # argument that it spends no LLM tokens — true, but it meant
+                # the Auto-sync switch said OFF while memories kept being
+                # delivered, and a switch that doesn't cover everything it
+                # appears to cover is worse than a slower one.
+                #
+                # Placed BEFORE `try_acquire_tick()`, not inside it: this
+                # writes files from a table, takes no agent decisions, and
+                # has nothing to race with a tick in flight. Gating it on the
+                # lock would mean a manual tick silently swallows the round.
+                if fire:
+                    await self._push_memory()
+
                 if fire and self._orch.try_acquire_tick():
                     try:
                         log.info(
@@ -130,6 +155,38 @@ class SyncTickScheduler:
                     break
                 except TimeoutError:
                     continue
+
+    async def _push_memory(self) -> None:
+        """Fan the memory store out, if the module is enabled.
+
+        Only `SyncConfig.enabled` is consulted, not `enrolled_agents`: which
+        agents receive a memory is already decided per entry by
+        `share_scope`, and module-level enrollment has no UI on any module
+        today (`toggleEnrollment` is unrendered). A second gate the user
+        cannot see would turn "I ticked codex and nothing arrived" into an
+        unanswerable question.
+        """
+        if self._memory_writer is None:
+            return
+        try:
+            async with self._sm() as db:
+                row = (
+                    await db.execute(
+                        select(SyncConfig).where(
+                            SyncConfig.module == SyncModule.MEMORY_STORE.value
+                        )
+                    )
+                ).scalar_one_or_none()
+            # A missing row means the migration hasn't run; default to ON so
+            # an upgrade doesn't silently stop delivering.
+            if row is not None and not row.enabled:
+                return
+            await self._memory_writer.push_all()
+        except Exception:
+            log.exception(
+                "memory fanout raised inside scheduler loop; "
+                "continuing so the sync tick still runs",
+            )
 
     async def _should_tick_now(self) -> bool:
         """Return True iff at least one enabled agent-mode module is due.

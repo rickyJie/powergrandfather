@@ -1,8 +1,9 @@
 /**
  * Pinia store for the agent-CLI catalogue.
  *
- * Loaded lazily and cached: the answer only changes when you install a CLI or
- * edit the catalogue, which is not something that happens mid-session.
+ * Loaded lazily and cached. The explicit Scan action refreshes both catalogue
+ * detection and the runtime backend list, so a CLI installed while CSM is
+ * open becomes selectable without restarting the backend.
  *
  * `enabled` governs whether a CLI is OFFERED in New Session, not whether it can
  * be spawned — the backend registry still honours an explicit request for a
@@ -21,6 +22,7 @@ import {
   type SessionCli,
 } from '../api/sessionClis'
 import { formatApiError } from '../api/client'
+import { useBackendsStore } from './backends'
 
 export const useSessionClisStore = defineStore('sessionClis', () => {
   const items = ref<SessionCli[]>([])
@@ -52,7 +54,15 @@ export const useSessionClisStore = defineStore('sessionClis', () => {
     scanning.value = true
     error.value = null
     try {
-      candidates.value = await discoverSessionClis()
+      const backends = useBackendsStore()
+      const [found, known] = await Promise.all([
+        discoverSessionClis(),
+        listSessionClis(),
+        backends.refresh(),
+      ])
+      candidates.value = found
+      items.value = known
+      loaded.value = true
     } catch (e) {
       error.value = formatApiError(e)
     } finally {

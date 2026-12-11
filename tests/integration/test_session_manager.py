@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,9 @@ async def test_spawn_and_stop(setup):
     # working yet. UserPromptSubmit/PreToolUse promote to RUNNING.
     assert sess.status == SessionStatus.IDLE
     assert sess.pid > 0
+    assert sess.runtime_binding is not None
+    assert sess.runtime_binding.runtime_epoch == 1
+    assert sess.runtime_binding.control_kind == "pty"
 
     # Send a tiny command so bash produces output.
     await mgr.write_input(sess.id, b"echo hello_csm\n")
@@ -156,6 +160,22 @@ async def test_spawn_and_stop(setup):
     assert b"hello_csm" in saved
 
 
+async def test_conversation_refuses_a_second_active_binding(setup):
+    mgr, _sm = setup
+    first = await mgr.create_session(cwd="/tmp", type=SessionType.INTERACTIVE)
+    assert first.runtime_binding is not None
+
+    with pytest.raises(ValueError, match="active runtime binding"):
+        await mgr.create_session(
+            cwd="/tmp",
+            type=SessionType.INTERACTIVE,
+            conversation_id=first.runtime_binding.conversation_id,
+            runtime_epoch=2,
+        )
+
+    await mgr.stop_session(first.id, graceful=True)
+
+
 async def test_list_sessions(setup):
     mgr, _ = setup
     a = await mgr.create_session(cwd="/tmp", type=SessionType.INTERACTIVE, title="A")
@@ -165,6 +185,49 @@ async def test_list_sessions(setup):
     assert a.id in ids and b.id in ids
     autos = await mgr.list_sessions(type_in=[SessionType.AUTO])
     assert all(r.type == SessionType.AUTO for r in autos)
+
+
+async def test_list_sessions_orders_by_end_time_on_request(setup):
+    """`order="ended_at"` is what makes a "recently closed" list correct.
+
+    The default is start order, and it buries exactly the row you want: a
+    session opened three weeks ago and closed five minutes ago sorts below one
+    opened yesterday and closed yesterday. The phone's drawer shows the last
+    few closed sessions, so it asks for end order instead.
+
+    An ORPHANED row can reach a terminal state without anyone recording an
+    end, which is why the sort coalesces to `started_at` — otherwise NULL
+    sorts those rows to one extreme and they either dominate the list or
+    vanish from it.
+    """
+    mgr, sm = setup
+    old = await mgr.create_session(cwd="/tmp", type=SessionType.INTERACTIVE, title="old")
+    new_ = await mgr.create_session(cwd="/tmp", type=SessionType.INTERACTIVE, title="new")
+    never = await mgr.create_session(cwd="/tmp", type=SessionType.INTERACTIVE, title="never")
+
+    base = datetime(2026, 1, 1, 12, 0, 0)
+    async with sm() as db:
+        # Started long ago, closed most recently — the row start-order hides.
+        row = await db.get(Session, old.id)
+        row.started_at, row.ended_at = base, base + timedelta(days=30)
+        row.status = SessionStatus.EXITED
+        # Started later, closed earlier.
+        row = await db.get(Session, new_.id)
+        row.started_at, row.ended_at = base + timedelta(days=10), base + timedelta(days=11)
+        row.status = SessionStatus.EXITED
+        # Terminal with no recorded end.
+        row = await db.get(Session, never.id)
+        row.started_at, row.ended_at = base + timedelta(days=5), None
+        row.status = SessionStatus.ORPHANED
+        await db.commit()
+
+    by_end = await mgr.list_sessions(order="ended_at")
+    assert [r.id for r in by_end][:2] == [old.id, new_.id]
+    # Coalesced, not dropped: day 5 sits between day 1+30 and day 11.
+    assert never.id in {r.id for r in by_end}
+
+    by_start = await mgr.list_sessions()
+    assert [r.id for r in by_start][0] == new_.id
 
 
 async def test_list_sessions_offset_and_exact_count(setup):

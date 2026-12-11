@@ -26,8 +26,10 @@ const backends = useBackendsStore()
 const clis = useSessionClisStore()
 
 onMounted(() => {
-  backends.ensureLoaded()
-  clis.ensureLoaded()
+  // Entering Settings is itself a rescan boundary. A CLI installed from an
+  // external terminal should move into "Installed" without a page reload.
+  backends.refresh()
+  clis.refresh()
 })
 
 const coreAgents = computed(() =>
@@ -204,8 +206,9 @@ const installHint = (c: { install: Record<string, string> }) =>
             <option value="launcher">Launcher (wraps an agent)</option>
           </select>
         </label>
-        <p class="acs-note">The binary must be on PATH now — a row for something
-          missing would be an option that can only fail.</p>
+        <p class="acs-note">The binary must be on PATH or in a supported user
+          install directory now — a missing command would be an option that can
+          only fail.</p>
         <p v-if="addError" class="acs-err">{{ addError }}</p>
         <div class="acs-modal-actions">
           <button class="acs-btn" @click="showAdd = false">Cancel</button>

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import logging
 import mimetypes
 import os
@@ -36,7 +37,13 @@ from typing import Any
 
 import markdown as md_lib
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import get_lexer_by_name, get_lexer_for_filename
@@ -71,6 +78,22 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"}
 _MARKDOWN_EXTS = {".md", ".markdown", ".mdown"}
 _HTML_EXTS = {".html", ".htm"}
 _YAML_EXTS = {".yaml", ".yml"}
+# Rendered by the vendored pdf.js rather than handed to the browser. Chrome on
+# the desktop has a built-in PDF plugin and would not need this; Android
+# WebView has none, so `application/pdf` there is a download, and a WebView
+# with no DownloadListener drops downloads silently. See _assets/pdf_viewer.js.
+_PDF_EXTS = {".pdf"}
+# Vendored pdf.js files, by exact name. A whitelist rather than a path join:
+# this is the only route that maps a URL segment onto a file inside the
+# package, and "serve any file under _assets" is a traversal bug waiting for a
+# refactor to introduce it.
+_PDFJS_FILES = {"pdf.min.mjs", "pdf.worker.min.mjs"}
+# `Sec-Fetch-Dest` values that mean "the browser is NAVIGATING a frame to
+# this", as opposed to pulling it in as a sub-resource (`embed`, `object`,
+# `image`, `script`) or fetching it from script (`empty`). The distinction is
+# what lets a PDF click be answered with a bridge page while `<embed
+# src="x.pdf">` and pdf.js's own range requests still receive the bytes.
+_NAV_FETCH_DESTS = {"document", "iframe", "frame"}
 
 
 def _check_allowed_roots(p: Path) -> None:
@@ -144,14 +167,54 @@ def _decode_dir_b64(s: str) -> Path:
 
 
 def _inline_url_for(p: Path) -> str:
-    """Return `/api/files/inline/{b64_dir}/{filename}` for a resolved file.
-    The filename is passed as a single path segment (already safe since
-    it's just the file's basename); sub-resources referenced inside the
-    HTML get their own inline requests via directory-relative resolution.
+    """Return the `/api/files/inline/{b64_dir}/{rel}` URL that renders `p`.
+
+    The mount is rooted at p's GRANDPARENT, with p served one directory down,
+    and that is the whole point rather than an accident.
+
+    Mounted at p's own parent, the document sits at the root of the URL space,
+    so a `../` link escapes the mount — the browser resolves it by eating the
+    b64 segment itself. Opening `<lib>/readings/paper.html` directly gave
+    `/api/files/inline/<b64>/paper.html`, and its own
+    `<a href="../pdfs/paper.pdf">打开本地 PDF</a>` resolved to
+    `/api/files/inline/pdfs/paper.pdf` — b64 gone, request meaningless. Every
+    `../` reference in the file died the same way: images, stylesheets, links.
+
+    The same file reached by clicking through `<lib>/index.html` worked
+    perfectly, because THAT mount is rooted at the library and the reading page
+    is a level down. So the bug only appeared when a nested page was opened as
+    the preview target, which is why it survived several rounds of testing
+    through the index.
+
+    One level of headroom, not more: `../` is what a generated site uses to
+    reach a sibling directory, and each extra level widens the mount for every
+    preview. `../../` still escapes — deliberately, since the alternative is an
+    unbounded root. Containment and the C6 allowlist are still enforced by
+    `inline()` against whatever this produces.
     """
     from urllib.parse import quote as urlquote
-    b64 = _encode_dir_b64(p.parent)
-    return f"/api/files/inline/{b64}/{urlquote(p.name, safe='')}"
+
+    parent = p.parent
+    root = parent.parent
+    rel = [p.name]
+    if root != parent and root.is_dir() and _roots_allow(root):
+        rel.insert(0, parent.name)
+    else:
+        # Filesystem root, or an allowlist that admits the parent but not the
+        # level above it. Fall back rather than 403 the whole preview.
+        root = parent
+    b64 = _encode_dir_b64(root)
+    return f"/api/files/inline/{b64}/" + "/".join(urlquote(s, safe="") for s in rel)
+
+
+def _roots_allow(p: Path) -> bool:
+    """`_check_allowed_roots` as a predicate, for choosing between two
+    candidate mounts rather than rejecting a request."""
+    try:
+        _check_allowed_roots(p)
+    except HTTPException:
+        return False
+    return True
 
 
 def _looks_binary(sample: bytes) -> bool:
@@ -415,6 +478,13 @@ def _lexer_short_name(lexer: Any) -> str:
 # CSS keeps single braces instead of the 129 `{{` escapes it needed inline.
 _HTML_HEAD = asset("preview_head.html")
 
+# The sticky header is its own asset because `embed` omits it entirely rather
+# than hiding it with CSS: "the framed page has no header of its own" is then
+# a property of the response a test can assert, not a stylesheet rule that a
+# later selector could quietly win against.
+_HTML_HEADER = asset("preview_header.html")
+_PDF_BRIDGE_HTML = asset("pdf_bridge.html")
+
 # Concatenated, not `.format`ed — the JS is full of braces.
 _HTML_FOOT = (
     "\n</div>\n"
@@ -502,6 +572,7 @@ def _shell(
     pygments_css: str = "",
     lang_label: str = "",
     session_context: dict[str, Any] | None = None,
+    embed: bool = False,
 ) -> str:
     """Wrap `body_html` in the full CSM preview shell.
 
@@ -513,6 +584,17 @@ def _shell(
     `{"sid": str, "title": str | None, "agent": str | None, "mode":
     "preview" | "diff"}`. The mode drives which counterpart link
     (preview ↔ diff) shows on the right side of the bar.
+
+    `embed` says this page is being framed by a host that already draws its
+    own chrome — the mobile app's preview overlay. It suppresses BOTH the
+    sticky header and the context bar, because everything they carry is
+    already on screen one layer up: filename, parent path, back, refresh.
+    Stacked, the three bars cost ~130px of a ~800px viewport to say the same
+    thing twice. It also drops the "View diff" link, whose `target="_blank"`
+    would throw the user out of the app into a browser tab. Palette and touch
+    sizing are NOT part of this flag: those follow the viewport and the
+    pointer type, so a preview URL opened directly in a phone browser gets
+    them too.
     """
     try:
         st = os.stat(os.path.expanduser(path_str))
@@ -529,21 +611,31 @@ def _shell(
     badge_html = (
         f'<span class="badge">{_html_escape(lang_label)}</span>' if lang_label else ""
     )
+    header_html = (
+        ""
+        if embed
+        else _HTML_HEADER.format(
+            breadcrumb_html=_build_breadcrumb(path_str),
+            path_escaped_attr=_html_escape(path_str),
+            path_encoded=urlquote(path_str, safe=""),
+            size=size,
+            mtime_abs=_html_escape(mtime_abs),
+            mtime_rel=_html_escape(mtime_rel),
+            file_icon_svg=_file_type_icon(ext),
+            badge_html=badge_html,
+        )
+    )
     head = _HTML_HEAD.format(
         style=asset("preview.css"),
         title=_html_escape(title),
-        breadcrumb_html=_build_breadcrumb(path_str),
-        path_escaped_attr=_html_escape(path_str),
-        path_encoded=urlquote(path_str, safe=""),
-        size=size,
-        mtime_abs=_html_escape(mtime_abs),
-        mtime_rel=_html_escape(mtime_rel),
         pygments_css=pygments_css,
-        file_icon_svg=_file_type_icon(ext),
-        badge_html=badge_html,
+        root_class="embed" if embed else "",
+        header_html=header_html,
     )
     ctx_bar_html = (
-        render_session_context_bar(path_str, session_context) if session_context else ""
+        render_session_context_bar(path_str, session_context)
+        if session_context and not embed
+        else ""
     )
     return head + ctx_bar_html + body_html + _HTML_FOOT
 
@@ -742,6 +834,15 @@ async def preview(
         None,
         description="If path is relative, resolve against this session's cwd. Ignored for absolute paths.",
     ),
+    embed: bool = Query(
+        False,
+        description=(
+            "Set by a host that frames this page and draws its own header "
+            "(the mobile preview overlay). Drops the sticky header and the "
+            "session context bar; does NOT change palette or touch sizing, "
+            "which follow the viewport."
+        ),
+    ),
 ):
     # OSS pass-through: if the caller handed us an s3:// URI (or the
     # `//bucket/key` residue you get when a browser strips the `s3:`
@@ -780,7 +881,7 @@ async def preview(
             f'<a class="btn" href="javascript:location.reload()">Retry</a>'
             f'</div>',
         )
-        return HTMLResponse(_shell(path, p.name, body, session_context=ctx), status_code=404)
+        return HTMLResponse(_shell(path, p.name, body, session_context=ctx, embed=embed), status_code=404)
     if p.is_dir():
         body = _state_card(
             "info",
@@ -792,7 +893,7 @@ async def preview(
             f'<button class="btn btn-ghost" type="button" data-copy-path="{_html_escape(str(p))}">Copy path</button>'
             f'</div>',
         )
-        return HTMLResponse(_shell(path, p.name, body, session_context=ctx), status_code=400)
+        return HTMLResponse(_shell(path, p.name, body, session_context=ctx, embed=embed), status_code=400)
     try:
         size = p.stat().st_size
     except OSError as e:
@@ -814,7 +915,42 @@ async def preview(
             f'<img class="preview" src="/api/files/raw?path={path_encoded}" alt="{_html_escape(p.name)}">'
             f'</div>'
         )
-        return HTMLResponse(_shell(path, p.name, body, lang_label=ext.lstrip(".").upper(), session_context=ctx))
+        return HTMLResponse(_shell(path, p.name, body, lang_label=ext.lstrip(".").upper(), session_context=ctx, embed=embed))
+
+    # PDFs: rendered by pdf.js, ABOVE the size gate and above the read. Both
+    # would be wrong here — a PDF worth reading is routinely tens of MB (the
+    # paper this was built for is 46 MB), and the viewer never asks for the
+    # whole file anyway: it fetches by range, one page at a time. Reading it
+    # into memory to decide it is too large to show would be the worst of both.
+    if ext in _PDF_EXTS:
+        body = f"""
+<div class="pdf-root" id="pdf-root" data-src="/api/files/raw?path={path_encoded}">
+  <div class="pdf-tools">
+    <span class="filename" title="{_html_escape(p.name)}">{_html_escape(p.name)}</span>
+    <span class="spacer"></span>
+    <span id="pdf-page-label">– / –</span>
+    <button type="button" id="pdf-zoom-out" title="Zoom out">−</button>
+    <span id="pdf-zoom-label">100%</span>
+    <button type="button" id="pdf-zoom-in" title="Zoom in">+</button>
+    <button type="button" id="pdf-zoom-fit" title="Fit width">Fit</button>
+    <a class="tool" href="/api/files/raw?path={path_encoded}" download title="Download the file">Download</a>
+  </div>
+  <div class="pdf-status" id="pdf-status">Loading…</div>
+  <div class="pdf-pages" id="pdf-pages"></div>
+</div>
+{script_tag("pdf_viewer.js", module=True)}
+"""
+        return HTMLResponse(
+            _shell(
+                path,
+                p.name,
+                body,
+                asset("pdf_viewer.css"),
+                lang_label="PDF",
+                session_context=ctx,
+                embed=embed,
+            )
+        )
 
     # Size gate — HTML gets its own (higher) cap because the render tab
     # streams through an iframe (`/inline/...`) instead of reading the
@@ -837,7 +973,7 @@ async def preview(
             f'<a class="btn btn-primary" href="/api/files/raw?path={path_encoded}" download>Download</a>'
             f'</div>',
         )
-        return HTMLResponse(_shell(path, p.name, body, session_context=ctx))
+        return HTMLResponse(_shell(path, p.name, body, session_context=ctx, embed=embed))
 
     try:
         raw = p.read_bytes()
@@ -853,7 +989,7 @@ async def preview(
             f'<a class="btn btn-primary" href="/api/files/raw?path={path_encoded}" download>Download raw</a>'
             f'</div>',
         )
-        return HTMLResponse(_shell(path, p.name, body, session_context=ctx))
+        return HTMLResponse(_shell(path, p.name, body, session_context=ctx, embed=embed))
 
     text = raw.decode("utf-8", errors="replace")
 
@@ -961,6 +1097,26 @@ async def preview(
     background: var(--accent-subtle);
   }}
   .html-tools .tool svg {{ width: 13px; height: 13px; }}
+
+  /* Embedded (the phone): the rendered page and a way back, nothing else.
+     The host overlay already draws a header with this filename, a close
+     button and a menu carrying Download / Open separately, so every control
+     here except Back is either a duplicate or meaningless:
+       - Source is a desktop debugging affordance;
+       - Full is a no-op when the preview already fills the screen;
+       - Open raw is `target="_blank"`, which on this device opens nothing.
+     Hidden with CSS rather than omitted server-side because the SAME page is
+     what a desktop tab gets; the mode is a property of the viewer. */
+  html.embed .html-tools .filename,
+  html.embed .html-tools #html-tool-source,
+  html.embed .html-tools #html-tool-fullscreen,
+  html.embed .html-tools a.tool {{ display: none; }}
+  /* …and with Back hidden too there is nothing left, so the bar itself goes
+     rather than leaving a band of empty padding above the document. */
+  html.embed .html-tools.is-empty {{ display: none; }}
+  html.embed .html-tools {{ padding: 8px 10px; }}
+  html.embed .html-tools .tool {{ padding: 9px 14px; font-size: 13px; }}
+
   .html-iframe-wrap {{ flex: 1 1 auto; min-height: 0; background: #fff; position: relative; }}
   .html-iframe {{ width: 100%; height: 100%; border: 0; background: #fff; display: block; }}
   /* Slide-over source panel, hidden by default. Fixed-position so it
@@ -1005,6 +1161,10 @@ async def preview(
 <div class="html-tools">
   <span class="filename" title="{filename_esc}">{filename_esc}</span>
   <span class="spacer"></span>
+  <button type="button" class="tool" id="html-tool-back" title="Back to the page" style="display:none">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+    Back
+  </button>
   <button type="button" class="tool" id="html-tool-source" title="View HTML source">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
     Source
@@ -1052,10 +1212,106 @@ async def preview(
         frame.requestFullscreen();
       }}
     }});
+
+    // --- PDF links inside the rendered HTML -----------------------------
+    // The frame is sandboxed without allow-same-origin, so pdf.js cannot run
+    // in it (opaque origin => every fetch is cross-origin). /inline answers a
+    // PDF *navigation* with a bridge page that posts up here instead; this
+    // reloads the frame with the viewer and a way back.
+    //
+    // The two checks below are the whole security argument for relaxing the
+    // sandbox: the message must come from THIS frame, and the path must be a
+    // PDF — which can only ever render as our own viewer. A hostile document
+    // can post whatever it likes; it cannot make this load its own markup
+    // with same-origin privileges.
+    var backBtn = document.getElementById('html-tool-back');
+    var tools = document.querySelector('.html-tools');
+
+    // Where Back goes. The frame's own history is unreachable — the document
+    // in it has an opaque origin, so `frame.contentWindow.history` throws —
+    // so the trail is kept out here, fed by the location the injected shim
+    // reports on each page it lands on.
+    //
+    // A paper library is a tree (index -> a reading page -> the PDF), and
+    // restoring the URL the frame was CREATED with would throw a reader two
+    // levels back to the index. `lastIndexOf` rather than a plain push, so
+    // going back up a branch truncates the trail instead of growing it
+    // forever on an index/detail/index/detail walk.
+    function normalize(u) {{
+      var abs = new URL(u, window.location.href);
+      return abs.pathname + abs.search + abs.hash;
+    }}
+    var trail = [normalize(frame.getAttribute('src'))];
+    var away = false;   // showing a PDF, or a page the shim cannot reach
+
+    function updateBack() {{
+      var show = away || trail.length > 1;
+      backBtn.style.display = show ? '' : 'none';
+      // The Source panel shows the markup of the file this page is FOR. Once
+      // the frame has moved on it would be describing a document that is not
+      // on screen, which is worse than not offering it.
+      srcBtn.style.display = show ? 'none' : '';
+      // Embedded, Back is the only control left, so an empty bar is just a
+      // band of padding above the document. CSS hides it on this class.
+      if (tools) tools.classList.toggle('is-empty', !show);
+    }}
+    function showPdf(path) {{
+      frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+      frame.src = '/api/files/preview?path=' + encodeURIComponent(path) + '&embed=1';
+      away = true;
+      updateBack();
+    }}
+    function goBack() {{
+      if (away) {{
+        // Off the trail entirely — return to the last page we were on
+        // without consuming a step of it.
+        away = false;
+        frame.setAttribute('sandbox', 'allow-scripts');
+        frame.src = trail[trail.length - 1];
+      }} else if (trail.length > 1) {{
+        trail.pop();
+        frame.src = trail[trail.length - 1];
+      }}
+      updateBack();
+    }}
+    backBtn.addEventListener('click', goBack);
+    updateBack();
+
+    window.addEventListener('message', function(e) {{
+      if (e.source !== frame.contentWindow) return;
+      var data = e.data;
+      if (!data) return;
+      if (data.csm === 'frame-location' && typeof data.url === 'string') {{
+        // Only same-origin /inline URLs are trail entries — an external page
+        // must never become what Back restores, or Back would leave the file
+        // preview altogether.
+        var here = new URL(data.url, window.location.href);
+        if (here.origin === window.location.origin
+            && here.pathname.indexOf('/api/files/inline/') === 0) {{
+          var url = normalize(here.href);
+          var seen = trail.lastIndexOf(url);
+          if (seen >= 0) trail.length = seen + 1;
+          else trail.push(url);
+          away = false;
+          updateBack();
+        }}
+        return;
+      }}
+      if (data.csm === 'frame-external') {{
+        // The shim cannot run on the page we are about to land on, so this
+        // arrives BEFORE the navigation. Back is the only way home from it.
+        away = true;
+        updateBack();
+        return;
+      }}
+      if (data.csm !== 'open-pdf' || typeof data.path !== 'string') return;
+      if (!/\\.pdf$/i.test(data.path)) return;
+      showPdf(data.path);
+    }});
   }})();
 </script>
 """
-        return HTMLResponse(_shell(path, p.name, body, pygments_css, lang_label="HTML", session_context=ctx))
+        return HTMLResponse(_shell(path, p.name, body, pygments_css, lang_label="HTML", session_context=ctx, embed=embed))
 
     # Markdown: source/rendered dual view.
     if ext in _MARKDOWN_EXTS:
@@ -1125,7 +1381,7 @@ async def preview(
   }})();
 </script>
 """
-        return HTMLResponse(_shell(path, p.name, body, pygments_css, lang_label="MD", session_context=ctx))
+        return HTMLResponse(_shell(path, p.name, body, pygments_css, lang_label="MD", session_context=ctx, embed=embed))
 
     # YAML: rendered as a collapsible tree by default with a Source toggle.
     # `local:5f872dbb` — user wanted yaml to be RENDERED (structural view)
@@ -1242,7 +1498,7 @@ async def preview(
 </script>
 """
         lang_label = "YAML" + (" ⚠" if parse_err else "")
-        return HTMLResponse(_shell(path, p.name, body, pygments_css, lang_label=lang_label, session_context=ctx))
+        return HTMLResponse(_shell(path, p.name, body, pygments_css, lang_label=lang_label, session_context=ctx, embed=embed))
 
     # Code / plain text via pygments.
     try:
@@ -1289,7 +1545,7 @@ async def preview(
         f'  <div class="code-scroll">{highlighted}</div>'
         f'</div>'
     )
-    return HTMLResponse(_shell(path, p.name, body, pygments_css, lang_label=lang_label, session_context=ctx))
+    return HTMLResponse(_shell(path, p.name, body, pygments_css, lang_label=lang_label, session_context=ctx, embed=embed))
 
 
 @router.get("/raw")
@@ -1312,7 +1568,7 @@ def raw(path: str = Query(..., description="Absolute or ~-prefixed file path")) 
 
 
 @router.get("/inline/{dir_b64}/{filename:path}")
-def inline(dir_b64: str, filename: str) -> FileResponse:
+def inline(request: Request, dir_b64: str, filename: str) -> Response:
     """Serve a file under a URL-mounted directory so relative sub-resources
     resolve normally in the browser.
 
@@ -1355,12 +1611,123 @@ def inline(dir_b64: str, filename: str) -> FileResponse:
     if not target.exists() or target.is_dir():
         raise HTTPException(status_code=404, detail="file not found")
 
+    # A PDF reached by CLICKING A LINK inside the previewed HTML, rather than
+    # by an <embed>/<object>/fetch, is answered with a bridge page instead of
+    # bytes. The frame it lands in is `sandbox="allow-scripts"`, i.e. an opaque
+    # origin, and pdf.js cannot run there: every fetch it makes — even to this
+    # same path — is cross-origin from an opaque origin and is blocked by CORS
+    # with no way to allow it that does not also open these files to any site
+    # the user has in another tab. So the bridge hands the click up to the
+    # preview shell, which IS same-origin and can render it.
+    #
+    # `Sec-Fetch-Dest` is what separates the two cases: a navigation reports
+    # `document`/`iframe`/`frame`, an embedded object reports `embed`/`object`,
+    # and pdf.js's own range requests report `empty`. Anything else still gets
+    # the bytes, so `<embed src="x.pdf">` inside a report keeps working.
+    dest = request.headers.get("sec-fetch-dest", "")
+    is_navigation = dest in _NAV_FETCH_DESTS
+    suffix = target.suffix.lower()
+    if suffix in _PDF_EXTS and is_navigation:
+        return HTMLResponse(_pdf_bridge_page(target))
+    # HTML navigations carry a shim that turns `target="_blank"` into an
+    # in-frame navigation. See the asset's own header for why a sandboxed
+    # frame makes such a link do nothing at all.
+    if suffix in _HTML_EXTS and is_navigation:
+        return _html_with_frame_shim(target)
+
     media_type, _ = mimetypes.guess_type(target.name)
     return FileResponse(
         str(target),
         media_type=media_type or "application/octet-stream",
         filename=target.name,
         content_disposition_type="inline",
+    )
+
+
+def _html_with_frame_shim(target: Path) -> Response:
+    """Stream `target`, then append the frame shim.
+
+    APPENDED, not prepended: a `<script>` ahead of `<!doctype html>` would put
+    the document in quirks mode and silently break the layout of every report
+    this preview exists to show.
+
+    Streamed rather than read, because the HTML branch's size cap is ten times
+    the generic one precisely on the grounds that this path never pulls the
+    file into memory — a Plotly dump lands in the megabytes and reading it to
+    glue on one script tag would give that cap a cost it was chosen not to
+    have. `Content-Length` stays exact, since both halves are known up front.
+    """
+    tail = f"\n{script_tag('preview_frame_shim.js')}\n".encode()
+
+    def stream():
+        with open(target, "rb") as fh:
+            while chunk := fh.read(65536):
+                yield chunk
+        yield tail
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/html",
+        headers={
+            "Content-Length": str(target.stat().st_size + len(tail)),
+            "Content-Disposition": f'inline; filename="{target.name}"',
+        },
+    )
+
+
+def _pdf_bridge_page(target: Path) -> str:
+    """Tiny page that asks the preview shell to open `target` in its viewer.
+
+    Posts to `parent` rather than navigating: the shell validates the message
+    came from its own frame and that the path is a PDF, then reloads the frame
+    with `sandbox="allow-scripts allow-same-origin"` — same-origin is safe for
+    the viewer because the viewer is OUR page, and it is the one privilege
+    pdf.js cannot do without.
+
+    Falls back to a plain redirect when there is no parent (someone opened the
+    inline URL directly), and to a visible link when the parent does not answer
+    — a preview shell older than this build would otherwise show a blank frame.
+    """
+    from urllib.parse import quote as urlquote
+
+    preview_href = f"/api/files/preview?path={urlquote(str(target), safe='')}&embed=1"
+    return _PDF_BRIDGE_HTML.format(
+        preview_href=_html_escape(preview_href),
+        name=_html_escape(target.name),
+        path_json=json.dumps(str(target)),
+    )
+
+
+@router.get("/_pdfjs/{name}")
+def pdfjs_asset(name: str) -> FileResponse:
+    """Serve the vendored pdf.js bundle (see `_assets/pdfjs/VENDOR.md`).
+
+    Not a CDN because the console is loopback-only behind an SSH tunnel and
+    every other preview asset is already local; a CDN would make the PDF
+    viewer the one page that fails without the open internet, on the device
+    most likely to be without it.
+
+    `name` is matched against a fixed set, never joined onto a path — a route
+    that maps a URL segment to a file inside the package is exactly where a
+    traversal bug gets introduced by a later well-meaning refactor.
+    """
+    if name not in _PDFJS_FILES:
+        raise HTTPException(status_code=404, detail="unknown asset")
+    target = Path(__file__).resolve().parent / "_assets" / "pdfjs" / name
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="asset not installed")
+    return FileResponse(
+        str(target),
+        # `.mjs` is not in the stdlib mimetypes table on every platform, and a
+        # module script served as text/plain is refused outright by the
+        # browser's strict MIME check for modules.
+        media_type="text/javascript",
+        headers={
+            # Version-pinned by content: the file only changes when the
+            # vendored bundle is replaced, and that is a deploy. 1.8 MB over
+            # the tunnel is worth not re-fetching per page.
+            "Cache-Control": "public, max-age=604800, immutable",
+        },
     )
 
 

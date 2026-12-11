@@ -303,6 +303,21 @@ class SyncService:
                 }
             ]
 
+        if module is SyncModule.MEMORY_STORE:
+            return [
+                {
+                    "name": None,
+                    "action": "unsupported",
+                    "detail": (
+                        "memory_store has no A→B path on purpose: CSM is the "
+                        "canonical copy, so importing goes through review. "
+                        "Use POST /api/memory/ingest to read the source's own "
+                        "entries, then /api/memory/ingest/confirm — the next "
+                        "fanout delivers them to every agent in scope."
+                    ),
+                }
+            ]
+
         source_adapter = self._reg.get(source)
         name_filter = set(names) if names else None
         scope = {source, target}
@@ -894,6 +909,13 @@ class DriftPoller:
     async def tick_once(self) -> None:
         """One full pass over (module, agent) pairs. Public for tests."""
         for module in SyncModule:
+            # The memory STORE has no drift poller: its canonical content is
+            # the `memory_entry` table and MemoryWriter rewrites the whole
+            # set, so "the agent's copy differs" is not a question anyone
+            # needs to ask between ticks. Falling through the branches below
+            # would be a silent no-op; saying so is cheaper to read.
+            if module is SyncModule.MEMORY_STORE:
+                continue
             enrolled = await self._svc._enrolled_for(module)
             for agent_name in enrolled:
                 adapter = self._reg.get(agent_name)
@@ -1068,6 +1090,7 @@ def _module_capability(module: SyncModule) -> Capability:
         SyncModule.MEMORY: Capability.SYNC_MEMORY,
         SyncModule.MCP: Capability.SYNC_MCP,
         SyncModule.SKILLS: Capability.SYNC_SKILLS,
+        SyncModule.MEMORY_STORE: Capability.MEMORY_STORE,
     }[module]
 
 

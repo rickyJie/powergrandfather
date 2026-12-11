@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Persists the single SSH profile used for the tunnel. Backed by
@@ -22,10 +24,18 @@ object ConfigStore {
     private const val K_REMOTE_PORT = "remote_port"
     private const val K_LOCAL_PORT = "local_port"
     private const val K_ACCESS_TOKEN = "access_token"
+    private const val K_OSS_ENABLED = "oss_enabled"
     private const val K_PUBKEY = "public_key"
     private const val K_BATTERY_PROMPT_SHOWN = "battery_prompt_shown"
 
     private lateinit var prefs: SharedPreferences
+    private val ossEnabledState = MutableStateFlow(false)
+    val ossEnabled = ossEnabledState.asStateFlow()
+
+    const val OSS_REMOTE_PORT = 8001
+
+    // A profile may already use 8001 for PGF on the phone.
+    fun ossLocalPort(profile: Profile): Int = if (profile.localPort == 8001) 8002 else 8001
 
     fun init(context: Context) {
         if (::prefs.isInitialized) return
@@ -39,6 +49,12 @@ object ConfigStore {
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
+        ossEnabledState.value = prefs.getBoolean(K_OSS_ENABLED, false)
+    }
+
+    fun setOssEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(K_OSS_ENABLED, enabled).apply()
+        ossEnabledState.value = enabled
     }
 
     data class Profile(
@@ -110,6 +126,9 @@ object ConfigStore {
     }
 
     fun clear() {
-        if (::prefs.isInitialized) prefs.edit().clear().apply()
+        if (::prefs.isInitialized) {
+            prefs.edit().clear().apply()
+            ossEnabledState.value = false
+        }
     }
 }

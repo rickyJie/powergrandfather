@@ -54,6 +54,11 @@
             android:parentActivityName=".DashboardActivity"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
+        <activity
+            android:name=".OssReaderActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
         <service
             android:name=".SshTunnelService"
             android:exported="false"

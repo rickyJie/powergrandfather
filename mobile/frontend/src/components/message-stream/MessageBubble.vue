@@ -340,6 +340,13 @@ onMounted(render);
   text-decoration-style: dashed;
   cursor: pointer;
 }
+/* A path written as `code` is wrapped in the anchor rather than replaced by
+   it, so the code span keeps its chip styling and would otherwise stay the
+   ordinary text colour — giving no sign it can be tapped. */
+.md-body :deep(a[data-file-path] > code) {
+  color: var(--primary);
+  border-color: var(--primary-soft);
+}
 .md-body :deep(blockquote) {
   margin: 0 0 10px;
   padding: 2px 12px;

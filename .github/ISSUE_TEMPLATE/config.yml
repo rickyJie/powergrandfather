@@ -5,4 +5,4 @@ contact_links:
     about: Check the documented recovery steps before opening an installation issue.
   - name: Known limits
     url: https://github.com/rickyJie/powergrandfather/blob/main/docs/known_issues.md
-    about: Confirm whether the behavior is an intentional v0.10.2 limitation.
+    about: Confirm whether the behavior is an intentional v0.13.0 limitation.

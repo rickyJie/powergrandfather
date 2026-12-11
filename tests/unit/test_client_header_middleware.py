@@ -61,6 +61,20 @@ def app() -> FastAPI:
     async def _files_oss() -> dict:
         return {"oss": True}
 
+    # OSS reader proxy — window.open target for the「OSS 查看」viewer.
+    @a.get("/api/oss-reader/proxy/{rest:path}")
+    async def _oss_reader_proxy(rest: str) -> dict:
+        return {"proxied": rest}
+
+    # OSS reader control — SPA axios calls; must STAY header-gated.
+    @a.post("/api/oss-reader/start")
+    async def _oss_reader_start() -> dict:
+        return {"started": True}
+
+    @a.get("/api/files/_pdfjs/{name}")
+    async def _files_pdfjs(name: str) -> dict:
+        return {"pdfjs": name}
+
     @a.get("/api/files/recent/abc")
     async def _files_recent() -> dict:
         return {"recent": True}
@@ -178,6 +192,46 @@ async def test_files_oss_redirect_exempt(app):
     async with AsyncClient(transport=transport, base_url="http://t") as c:
         r = await c.get("/api/files/oss-redirect?uri=s3://b/k")
         assert r.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_oss_reader_proxy_exempt(app):
+    """/api/oss-reader/proxy/* bypasses — the viewer page is a window.open
+    target; browsers cannot attach custom headers on top-level navigation."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://t") as c:
+        r = await c.get("/api/oss-reader/proxy/open?uri=s3://b/k")
+        assert r.status_code == 200
+        assert r.json() == {"proxied": "open"}
+
+
+@pytest.mark.asyncio
+async def test_oss_reader_control_still_gated(app):
+    """start/stop are SPA calls with state effects — the header stays
+    required, only the viewer relay is exempt."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://t") as c:
+        r = await c.post("/api/oss-reader/start")
+        assert r.status_code == 400
+        assert "X-CSM-Client" in r.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_files_pdfjs_exempt(app):
+    """/api/files/_pdfjs/* bypasses — it is `import`ed by the PDF viewer's
+    module script, and a `<script>` fetch carries no custom header.
+
+    A SUBRESOURCE of an exempt page is not itself exempt, and that is how the
+    PDF viewer shipped broken: the shell answered 200, its import of
+    pdf.min.mjs was refused 400, and the page sat on "Loading…" with the only
+    evidence in a console nobody has on a phone. Both the httpx client and the
+    browser harness inject the header on every request, so every test passed.
+    """
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://t") as c:
+        r = await c.get("/api/files/_pdfjs/pdf.min.mjs")
+        assert r.status_code == 200
+        assert (await c.get("/api/files/_pdfjs/pdf.worker.min.mjs")).status_code == 200
 
 
 @pytest.mark.asyncio

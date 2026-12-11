@@ -30,8 +30,15 @@
     <!-- Primary + secondary actions -->
     <string name="action_connect_open">连接并打开 PGF</string>
     <string name="action_reconnect_open">重新连接并打开 PGF</string>
-    <string name="action_open_web">打开网页</string>
+    <string name="action_open_web">打开 PGF</string>
     <string name="action_disconnect">断开连接</string>
+    <string name="action_enable_oss">启用 OSS</string>
+    <string name="toast_oss_unavailable">OSS 暂不可用，请检查服务器上的 OSS 阅读服务。</string>
+    <string name="toast_no_browser">手机没有可打开链接的浏览器。</string>
+    <string name="action_settings">设置</string>
+    <string name="action_setup_connection">设置连接</string>
+    <string name="title_connection_settings">连接设置</string>
+    <string name="action_back_home">返回</string>
 
     <string name="advanced_show">高级选项 ▾</string>
     <string name="advanced_hide">高级选项 ▴</string>

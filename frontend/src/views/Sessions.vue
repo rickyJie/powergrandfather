@@ -16,10 +16,11 @@ import { apiErrorMessage } from '../lib/apiError'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
-import { sessionsApi, type SessionRow } from '../api/sessions'
+import { sessionsApi, shouldResumeInTerminal, type SessionRow } from '../api/sessions'
 import { sessionProjectsApi, type SessionProject } from '../api/sessionProjects'
 import { fsApi } from '../api/fs'
 import { filesApi } from '../api/files'
+import { ossReaderApi, type OssReaderStatus } from '../api/ossReader'
 import SessionTreeNode from '../components/SessionTreeNode.vue'
 import FilePicker from '../components/FilePicker.vue'
 import SessionProjectManagerModal from '../components/SessionProjectManagerModal.vue'
@@ -40,7 +41,9 @@ import { useCreateSessionForm } from '../composables/useCreateSessionForm'
 import { useSessionClisStore } from '../stores/sessionClis'
 import type { TerminalConnectionState, TerminalDisconnectReason } from '../composables/useTerminalManager'
 import { formatApiError, POLL_GET_MAX_MS } from '../api/client'
+import { setOssReaderHealthy } from '../lib/ossLink'
 import { createSliceRetention } from '../lib/sliceRetention'
+import { createTerminalClipboardGesture, createTerminalMouseSelection, routeTerminalContextMenu, selectTerminalDrag } from '../lib/terminalClipboard'
 
 const toast = useToast()
 const route = useRoute()
@@ -281,12 +284,47 @@ const sliceRetention = createSliceRetention<(typeof SLICE_KEYS)[number], Session
 /** Slices the most recent refreshOnce() rendered from cache. */
 const staleSlices = ref(new Set<(typeof SLICE_KEYS)[number]>())
 
+/** Split the single live query back into the two slices the view renders.
+ *
+ *  The live sections used to be two requests that differed only by `type`,
+ *  and that cost more than a round trip: a request has a ~1.2% chance of
+ *  landing on a forwarded connection that swallows it, and the chance is a
+ *  property of the CONNECTION, not the query — so a view assembled from N
+ *  requests fails N times as often. Measured 2026-09-10, `/api/sessions` was
+ *  failing 11.5% against `/api/worktime/live`'s 1.7% at 2.6x the volume,
+ *  which is what a fan-out buys you. `type` takes a comma-separated list, so
+ *  one request returns both and the partition is free. */
+function splitLive(
+  live: SessionSlice,
+): { active: SessionSlice; auto: SessionSlice } {
+  const pick = (isAuto: boolean): SessionSlice => {
+    const items = live.items.filter((r) => (r.type === 'auto') === isAuto)
+    // `count` is derived rather than taken from the server: fetchAllSessionPages
+    // has already walked every page, so the partition IS the total.
+    return { ...live, items, count: items.length, page_count: items.length }
+  }
+  return { active: pick(false), auto: pick(true) }
+}
+
 async function refreshOnce() {
-  const settled = await Promise.allSettled([
-    fetchAllSessionPages({ status: LIVE_STATUSES, type: 'interactive' }),
-    fetchAllSessionPages({ status: LIVE_STATUSES, type: 'auto' }),
+  const [liveSettled, historySettled] = await Promise.allSettled([
+    fetchAllSessionPages({ status: LIVE_STATUSES, type: 'interactive,auto' }),
     fetchHistorySnapshot(),
   ])
+  // Re-expand to the three slices `sliceRetention` and the view are written
+  // against. When the one live request fails, both live slices fail together —
+  // which is now simply true, rather than something retention has to model.
+  const liveParts: [PromiseSettledResult<SessionSlice>, PromiseSettledResult<SessionSlice>] =
+    liveSettled.status === 'fulfilled'
+      ? (() => {
+          const { active, auto } = splitLive(liveSettled.value)
+          return [
+            { status: 'fulfilled', value: active },
+            { status: 'fulfilled', value: auto },
+          ]
+        })()
+      : [liveSettled, liveSettled]
+  const settled = [...liveParts, historySettled]
   const { values, stale } = sliceRetention.apply(settled)
   staleSlices.value = stale
   const { active, auto, history } = values
@@ -452,6 +490,7 @@ const activeSessionOrphaned = computed(() => {
   const s = activeSession.value
   return !!s && s.status === 'orphaned'
 })
+const activeSessionIsAcp = computed(() => activeSession.value?.runtime?.control === 'acp')
 const activeSessionResumable = computed(() => {
   const s = activeSession.value
   // Orphaned rows are deliberately NOT resumable from the UI. Backend
@@ -460,9 +499,18 @@ const activeSessionResumable = computed(() => {
   // which routinely nuked the user's live claude when the orphan was
   // still driven from another terminal (2026-07-25 incident).
   if (!s || !activeSessionClosed.value || s.superseded_by) return false
+  // The backend decides; see `resumable` in sessions.py. An ACP row's
+  // resume depends on the profile keeping the `resume` feature after the
+  // handshake, which this client cannot compute — the old branch here
+  // assumed only opencode/cursor-agent ever had ACP resume.
+  if (typeof s.resumable === 'boolean') return s.resumable
+  if (s.runtime?.control === 'acp') {
+    return !!s.external_session_id && (s.runtime.features || []).includes('resume')
+  }
   const agent = s.agent || s.backend || 'claude'
   if (agent === 'claude') return !!s.external_session_id && s.jsonl_present !== false
   if (agent === 'codex') return !!(s.external_session_id || s.rollout_path)
+  if (['opencode', 'cursor-agent', 'pi', 'dsh'].includes(agent)) return !!s.external_session_id
   return false
 })
 
@@ -602,7 +650,6 @@ const terminalReconnectAttempt = ref(0)
 // Set when a 'disconnected' state is terminal (session ended / unauthorized)
 // so the banner explains why and hides the futile "Reconnect now" (F3).
 const terminalDisconnectReason = ref<TerminalDisconnectReason | null>(null)
-let pasteWarnedThisMount = false
 type PasteMode = 'ok' | 'denied' | 'insecure' | 'unknown'
 const pasteMode = ref<PasteMode>('unknown')
 
@@ -618,87 +665,178 @@ async function probePasteCapability() {
   } catch { pasteMode.value = 'ok' }
 }
 
+const terminalClipboardGesture = createTerminalClipboardGesture()
+const terminalMouseSelection = createTerminalMouseSelection()
 const term = useTerminalManager({
   onClose: () => scheduleRefresh(),
+  onOsc52Copy: (text, written) => {
+    // Codex's own copy reaches the browser through OSC 52.
+    terminalClipboardGesture.invalidateOwnCopy()
+    void written.then(ok => {
+      if (ok) {
+        terminalClipboardGesture.recordOwnCopy(text)
+        toast.success('Copied to clipboard')
+      } else {
+        toast.error('Terminal copy failed: browser clipboard write blocked')
+      }
+    })
+  },
   onConnectionState: (state, attempt, reason) => {
     terminalConnectionState.value = state
     terminalReconnectAttempt.value = attempt
     terminalDisconnectReason.value = state === 'disconnected' ? (reason ?? null) : null
   },
 })
+let removeTerminalClipboardHandlers: (() => void) | null = null
+
+// A copy elsewhere in the page, or leaving this tab, may change the system
+// clipboard. Drop the in-page fast path so the next paste reads it afresh.
+function invalidateTerminalCopy() { terminalClipboardGesture.invalidateOwnCopy() }
+document.addEventListener('copy', invalidateTerminalCopy, true)
+document.addEventListener('cut', invalidateTerminalCopy, true)
+window.addEventListener('blur', invalidateTerminalCopy)
 
 async function attachTerm(sid: string) {
   if (!termRef.value) return
-  pasteWarnedThisMount = false
-  await term.attach(termRef.value, sessionsApi.wsUrl(sid), sid)
+  removeTerminalClipboardHandlers?.()
+  removeTerminalClipboardHandlers = null
+  await term.attach(termRef.value, sessionsApi.wsUrl(sid), sid, {
+    redrawAfterReplay: rows.value.find(s => s.id === sid)?.agent === 'opencode',
+  })
   // Right-click clipboard on mount element
   const mountEl = term.getMountElement()
   if (mountEl) {
-    const handler = onTermContextMenu
-    mountEl.addEventListener('contextmenu', handler)
-    ;(mountEl as any).__csm_ctx = handler
+    let dragStart: { x: number; y: number } | null = null
+    let dragEnd: { x: number; y: number } | null = null
+    const restoreMouseSelection = () => {
+      const t = term.getTerminal()
+      const screen = mountEl.querySelector<HTMLElement>('.xterm-screen')
+      if (dragStart && dragEnd && terminalMouseSelection.hasSelection() && t && screen && !t.hasSelection()) {
+        selectTerminalDrag(t, screen.getBoundingClientRect(), dragStart, dragEnd)
+      }
+    }
+    const mouseDownHandler = (ev: MouseEvent) => {
+      const t = term.getTerminal()
+      if (ev.button === 0) {
+        dragEnd = null
+        if (t && t.modes.mouseTrackingMode !== 'none') {
+          terminalMouseSelection.down(ev.clientX, ev.clientY)
+          dragStart = { x: ev.clientX, y: ev.clientY }
+        } else {
+          terminalMouseSelection.reset()
+          dragStart = null
+        }
+        return
+      }
+      if (ev.button !== 2) return
+      if (!t) { terminalClipboardGesture.reset(); return }
+      terminalClipboardGesture.capture(t)
+      if (t.modes.mouseTrackingMode !== 'none' && (
+        terminalClipboardGesture.hasSelection(t) || !terminalMouseSelection.hasSelection()
+      )) {
+        // xterm selection is copied by CSM. With no selection, CSM pastes.
+        // Neither action should also send a right mouse press to Codex.
+        ev.stopPropagation()
+      }
+    }
+    const mouseMoveHandler = (ev: MouseEvent) => {
+      terminalMouseSelection.move(ev.clientX, ev.clientY, Boolean(ev.buttons & 1))
+    }
+    const mouseUpHandler = (ev: MouseEvent) => {
+      if (ev.button !== 0) return
+      terminalMouseSelection.up()
+      if (dragStart && terminalMouseSelection.hasSelection()) {
+        dragEnd = { x: ev.clientX, y: ev.clientY }
+        restoreMouseSelection()
+      } else dragStart = null
+    }
+    const keyDownHandler = (ev: KeyboardEvent) => {
+      if (!['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) {
+        terminalMouseSelection.reset()
+        dragStart = null
+        dragEnd = null
+      }
+    }
+    mountEl.addEventListener('mousedown', mouseDownHandler, true)
+    mountEl.addEventListener('keydown', keyDownHandler, true)
+    window.addEventListener('mousemove', mouseMoveHandler, true)
+    // xterm forwards mouse events to the TUI as user input, which clears its
+    // selection. Restore after xterm's document/element handlers have run.
+    window.addEventListener('mouseup', mouseUpHandler)
+    window.addEventListener('mousemove', restoreMouseSelection)
+    mountEl.addEventListener('contextmenu', onTermContextMenu)
+    removeTerminalClipboardHandlers = () => {
+      mountEl.removeEventListener('mousedown', mouseDownHandler, true)
+      mountEl.removeEventListener('keydown', keyDownHandler, true)
+      window.removeEventListener('mousemove', mouseMoveHandler, true)
+      window.removeEventListener('mouseup', mouseUpHandler)
+      window.removeEventListener('mousemove', restoreMouseSelection)
+      mountEl.removeEventListener('contextmenu', onTermContextMenu)
+      terminalClipboardGesture.reset()
+      terminalMouseSelection.reset()
+    }
   }
   requestAnimationFrame(() => term.focus())
 }
 function detachTerm() {
-  const mountEl = term.getMountElement()
-  if (mountEl) {
-    const h = (mountEl as any).__csm_ctx
-    if (h) mountEl.removeEventListener('contextmenu', h)
-    delete (mountEl as any).__csm_ctx
-  }
+  removeTerminalClipboardHandlers?.()
+  removeTerminalClipboardHandlers = null
   term.detach()
   terminalConnectionState.value = 'disconnected'
   terminalReconnectAttempt.value = 0
   terminalDisconnectReason.value = null
 }
 async function onTermContextMenu(ev: MouseEvent) {
-  ev.preventDefault()
   const t = term.getTerminal()
   if (!t) return
-  if (t.hasSelection()) {
-    const sel = t.getSelection()
-    if (sel) {
-      try { await navigator.clipboard?.writeText?.(sel) }
-      catch (e) {
-        // Keep the domain-specific fallback: an empty DOMException message
-        // is far less useful here than naming the actual cause.
-        const why = e instanceof Error && e.message ? e.message : 'clipboard blocked'
-        toast.error(`Copy failed: ${why}`)
+  const action = routeTerminalContextMenu(
+    ev, terminalClipboardGesture, t,
+    t.modes.mouseTrackingMode !== 'none' && terminalMouseSelection.hasSelection(),
+  )
+  if (action === 'terminal-copy') return
+  if (action === 'paste') {
+    const paste = () => {
+      if (term.getTerminal() !== t) return
+      const ownCopy = terminalClipboardGesture.ownCopiedText()
+      if (ownCopy !== null) {
+        t.paste(ownCopy)
+        t.focus()
+      } else {
+        void pasteFromClipboard()
       }
     }
-    t.clearSelection()
+    paste()
     return
   }
-  await pasteFromClipboard()
+  const copyResult = await terminalClipboardGesture.copy(t)
+  if (copyResult === 'copied') {
+    terminalMouseSelection.reset()
+    toast.success('Copied')
+    return
+  }
+  if (copyResult === 'failed') {
+    toast.error('Copy failed: clipboard blocked')
+    return
+  }
 }
 
 async function pasteFromClipboard() {
   const t = term.getTerminal()
   if (!t) return
-  let text = ''
-  if (window.isSecureContext && navigator.clipboard?.readText) {
-    try { text = await navigator.clipboard.readText() } catch {}
-  }
-  if (!text) {
-    try {
-      const ta = document.createElement('textarea')
-      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'
-      document.body.appendChild(ta)
-      ta.focus()
-      const ok = document.execCommand('paste')
-      if (ok) text = ta.value
-      document.body.removeChild(ta)
-    } catch {}
-  }
-  if (text) { t.paste(text); t.focus(); return }
-  if (pasteWarnedThisMount) return
   if (!window.isSecureContext) {
-    toast.warn('Paste blocked: browser needs http://localhost or HTTPS. Ctrl-Shift-V still works.')
-    pasteWarnedThisMount = true
-  } else if (pasteMode.value === 'denied') {
-    toast.warn('Clipboard read denied. Use Ctrl-Shift-V, or grant via the padlock.')
-    pasteWarnedThisMount = true
+    toast.error('Paste requires localhost or HTTPS')
+    return
+  }
+  if (!navigator.clipboard?.readText) {
+    toast.error('Browser clipboard access unavailable')
+    return
+  }
+  try {
+    // Chrome/Edge can request clipboard-read permission on the first paste.
+    const text = await navigator.clipboard.readText()
+    if (text && term.getTerminal() === t) { t.paste(text); t.focus() }
+  } catch {
+    toast.error('Clipboard read blocked. Allow clipboard access for this site, then retry.')
   }
 }
 
@@ -756,16 +894,21 @@ const fsAllSessions = computed(() =>
 const fsVisibleSessions = computed(() => fsAllSessions.value.slice(0, FS_STRIP_CAP))
 const fsOverflowSessions = computed(() => fsAllSessions.value.slice(FS_STRIP_CAP))
 const chipItems = computed<ChipItem[]>(() =>
-  fsVisibleSessions.value.map(s => ({
-    sid: s.id,
-    title: s.title || s.id.slice(0, 8),
-    status: s.status,
-    unreadCount: s.unread_count || 0,
-    isActive: s.id === activeSid.value,
-    pinned: !!s.pinned,
-    manualUnread: !!s.manual_unread,
-    tooltip: `${s.cwd}${s.pid ? ' · pid ' + s.pid : ''} · ${formatTime(s.last_activity_ts)}`,
-  }))
+  fsVisibleSessions.value.map(s => {
+    const unreadCount = notifStore.unreadForSession(s.id)
+    return {
+      sid: s.id,
+      title: s.title || s.id.slice(0, 8),
+      status: s.status,
+      unreadCount,
+      isActive: s.id === activeSid.value,
+      pinned: !!s.pinned,
+      manualUnread: !!s.manual_unread,
+      tooltip: `${sessionStatusLabel(s.status)} · ${s.cwd}`
+        + `${s.pid ? ' · pid ' + s.pid : ''} · ${formatTime(s.last_activity_ts)}`
+        + `${unreadCount ? ` · ${unreadCount} unread` : ''}`,
+    }
+  })
 )
 function onFsOverflowClick(ev: MouseEvent) {
   const items: ContextMenuItem[] = fsOverflowSessions.value.map(s => ({
@@ -800,6 +943,12 @@ function stateTag(status: string): string {
   if (status === 'orphaned') return 'orphaned'
   if (status === 'exited') return 'exited'
   return 'info'
+}
+function sessionStatusLabel(status: string): string {
+  if (status === 'running' || status === 'starting') return 'agent working'
+  if (status === 'idle' || status === 'waiting_input') return 'waiting for input'
+  if (status === 'waiting_auth') return 'permission needed'
+  return status
 }
 function isWaitingAuth(s: SessionRow): boolean { return s.status === 'waiting_auth' }
 function isClosed(s: SessionRow): boolean { return s.status === 'exited' || s.status === 'crashed' }
@@ -901,7 +1050,7 @@ async function createSession() {
       upsertSessionRow(result)
       selectSession(result.id)
       form.reset()
-      toast.success(`Session started in ${cwdSnapshot}`)
+      toast.success(`${result.status === 'starting' ? 'Session starting' : 'Session started'} in ${cwdSnapshot}`)
     }
   } finally {
     toast.dismiss(pendingId)
@@ -951,14 +1100,9 @@ async function saveTitle() {
 }
 function cancelEditTitle() { editingTitle.value = false }
 
-// Click-send helpers — route through xterm.paste() which triggers term.onData
-// (WS-forwarded by useTerminalManager). Bracketed-paste wrapping is a minor
-// tradeoff vs raw ws.send bytes; shells / claude handle both fine for these
-// short sequences.
+// Control keys have the same byte framing as physical keyboard input.
 function sendBytes(data: string | Uint8Array) {
-  if (!term.isConnected()) return
-  const str = typeof data === 'string' ? data : new TextDecoder().decode(data)
-  try { term.getTerminal()?.paste(str) } catch (_) { /* ignore */ }
+  term.sendRaw(data)
 }
 function focusTerm() { term.focus() }
 function sendEsc()   { sendBytes('\x1b'); focusTerm() }
@@ -979,17 +1123,12 @@ function toggleNavKeys() {
   navKeysExpanded.value = !navKeysExpanded.value
   try { localStorage.setItem('csm.sess.navkeys.expanded', navKeysExpanded.value ? '1' : '0') } catch {}
 }
-const clipHintText = computed(() => {
-  if (pasteMode.value === 'insecure' || pasteMode.value === 'denied')
-    return '⚠ paste blocked · Ctrl-Shift-V still works'
-  return '📋 select + right-click to copy · right-click to paste'
-})
+const clipHintText = '📋 select + right-click to copy · right-click to paste'
 const pasteHintTitle = computed(() => {
-  if (pasteMode.value === 'insecure') return 'Right-click paste needs a secure context (localhost or HTTPS). Copy still works.'
-  if (pasteMode.value === 'denied') return 'Clipboard read denied. Grant permission via the browser padlock, or use Ctrl-Shift-V.'
-  return 'Select text and right-click to copy; right-click on an empty area to paste.'
+  if (pasteMode.value === 'insecure' || pasteMode.value === 'denied')
+    return 'Allow clipboard access for this site to paste with one right-click.'
+  return 'Select text and right-click to copy; right-click without a selection to paste.'
 })
-const pasteHintWarn = computed(() => pasteMode.value === 'insecure' || pasteMode.value === 'denied')
 
 // Session-level actions
 async function togglePin(s: SessionRow) {
@@ -1104,11 +1243,13 @@ async function resumeSession(sid: string, ev?: Event) {
   if (resumingIds.value.has(sid)) return
   resumingIds.value = new Set([...resumingIds.value, sid])
   try {
-    const fresh = await sessionsApi.resume(sid)
+    const source = rows.value.find(row => row.id === sid)
+    const fresh = await sessionsApi.resume(sid, false, shouldResumeInTerminal(source))
+    upsertSessionRow(fresh)
     await refresh()
     router.push(`/sessions/${fresh.id}`)
     filter.value = 'active'
-    toast.success('Resumed session')
+    toast.success(fresh.status === 'starting' ? 'Resuming session' : 'Resumed session')
   } catch (e) { toast.error(`Resume failed: ${apiErrorMessage(e)}`) }
   finally {
     const next = new Set(resumingIds.value); next.delete(sid); resumingIds.value = next
@@ -1255,10 +1396,13 @@ function buildMenuItems(s: SessionRow): ContextMenuItem[] {
     icon: '🔴', action: () => toggleManualUnread(s),
   })
   items.push({ label: '', divider: true })
-  if (closed && (
-    ((s.agent || 'claude') === 'claude' && !!s.external_session_id && s.jsonl_present !== false)
-    || ((s.agent || s.backend) === 'codex' && !!(s.external_session_id || s.rollout_path))
-  ) && !s.superseded_by)
+  if (closed && !s.superseded_by && (
+    typeof s.resumable === 'boolean'
+      ? s.resumable
+      : ((s.agent || 'claude') === 'claude' && !!s.external_session_id && s.jsonl_present !== false)
+        || ((s.agent || s.backend) === 'codex' && !!(s.external_session_id || s.rollout_path))
+        || (['opencode', 'cursor-agent', 'pi', 'dsh'].includes(s.agent || '') && !!s.external_session_id)
+  ))
     items.push({ label: 'Resume in fresh PTY', icon: '▶', action: () => resumeSession(s.id) })
   items.push({ label: 'Rename', icon: '✎', action: () => renameFromMenu(s.id) })
   if (sessionProjects.value.length > 0) {
@@ -1311,6 +1455,45 @@ async function openRecentFiles(ev?: MouseEvent) {
   const x = ev?.clientX ?? window.innerWidth / 2
   const y = ev?.clientY ?? 100
   ui.openContextMenu(x, y, items)
+}
+
+// ---------------------------------------------------------------------------
+// OSS 查看 — one button toggling the loopback reader process.
+// ---------------------------------------------------------------------------
+// `healthy` is mirrored into lib/ossLink's gate, which flips `s3://` hrefs
+// (chat markdown AND terminal clicks) to the inline viewer at
+// /api/oss-reader/proxy/open. The POST answers with the settled snapshot
+// (start is idempotent and adopts an already-healthy reader), so no polling.
+const ossStatus = ref<OssReaderStatus | null>(null)
+const ossBusy = ref(false)
+const ossOn = computed(() => ossStatus.value?.healthy === true)
+
+function applyOssStatus(st: OssReaderStatus): void {
+  ossStatus.value = st
+  setOssReaderHealthy(st.healthy)
+}
+
+/** Fail-silent re-sync (mount / tab visible again); drift is not an error. */
+async function refreshOssStatus(): Promise<void> {
+  try {
+    applyOssStatus(await ossReaderApi.status())
+  } catch { /* keep last known state */ }
+}
+
+async function toggleOssReader(): Promise<void> {
+  if (ossBusy.value) return
+  ossBusy.value = true
+  try {
+    const st = await (ossOn.value ? ossReaderApi.stop() : ossReaderApi.start())
+    applyOssStatus(st)
+    if (st.healthy) toast.success('OSS 查看已开启')
+    else if (!st.running) toast.info('OSS 查看已关闭')
+    else toast.warn('OSS 阅读器仍在停止中，稍后自动同步')
+  } catch (e) {
+    toast.error(`OSS 查看: ${formatApiError(e)}`)
+  } finally {
+    ossBusy.value = false
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,6 +1558,7 @@ function eventSessionId(e: CSMEvent): string | null {
   }
   if (e.project_path) {
     const agent = String(e.payload?.agent || e.payload?.backend || '')
+    if (agent === 'codex') return null
     const candidates = rows.value.filter((row) =>
       row.cwd === e.project_path
       && bucketOf(row) !== 'history'
@@ -1388,6 +1572,13 @@ function eventSessionId(e: CSMEvent): string | null {
 function applyEventPatch(sid: string, e: CSMEvent) {
   const prior = rows.value.find((row) => row.id === sid)
   if (!prior) return
+  if (['codex', 'pi'].includes(prior.agent || prior.backend || '')) {
+    const state = e.payload?.session_state as Partial<SessionRow> | undefined
+    if (state && typeof state.status === 'string') {
+      upsertSessionRow({ ...prior, ...state })
+    }
+    return
+  }
   // C1: session.tool_progress is the high-frequency stream (many frames per
   // running tool). Bumping last_activity_ts on every frame makes
   // sessionRowsEqual false every time → a new rows array → a full filter-tree
@@ -1478,6 +1669,7 @@ function scheduleChangesRefresh() {
 }
 function isSessionRelevantEvent(e: CSMEvent) {
   return e.type.startsWith('session.')
+    || e.type === 'tool.completed'
     || e.type === 'message.user_sent'
     || e.type === 'message.assistant_done'
 }
@@ -1485,6 +1677,9 @@ function isFileTouchEvent(e: CSMEvent) { return e.type === 'session.tool_progres
 function onVisibilityChange() {
   if (typeof document !== 'undefined' && !document.hidden) {
     refresh().catch(() => {})
+    // Reader may have died while the tab was hidden; re-sync immediately so
+    // no link points at a dead reader for up to a full interval.
+    void refreshOssStatus()
     if (activeSid.value) beginReadEngagement(activeSid.value)
   } else cancelReadEngagement()
 }
@@ -1516,8 +1711,15 @@ watch(activeSid, async (sid) => {
   await nextTick()
   cancelReadEngagement()
   if (sid) {
-    const selected = rows.value.find((row) => row.id === sid)
-    if (selected && isClosed(selected)) detachTerm()
+    let selected = rows.value.find((row) => row.id === sid)
+    if (!selected) {
+      try {
+        selected = await sessionsApi.get(sid)
+        upsertSessionRow(selected)
+      } catch { /* the list refresh can retry */ }
+    }
+    if (activeSid.value !== sid) return
+    if (!selected || isClosed(selected) || selected.runtime?.control === 'acp') detachTerm()
     else attachTerm(sid)
     beginReadEngagement(sid)
     fs.loadRecentFiles(sid).catch(() => {})
@@ -1581,6 +1783,9 @@ onMounted(async () => {
   // Cheap + cached; the launcher control needs it before the dialog opens.
   sessionClis.ensureLoaded()
   probePasteCapability()
+  // OSS 查看: seed the link gate once (fail-silent — endpoint absent ⇒ gate
+  // stays closed ⇒ links keep their pre-reader behaviour).
+  void refreshOssStatus()
   try {
     await Promise.all([refresh(), loadSessionProjects()])
   } catch {
@@ -1603,7 +1808,9 @@ onMounted(async () => {
   mobileMedia.addEventListener('change', onMobileMediaChange)
   if (activeSid.value) {
     const selected = activeSession.value
-    if (selected && !isClosed(selected)) setTimeout(() => attachTerm(activeSid.value!), 0)
+    if (selected && !isClosed(selected) && selected.runtime?.control !== 'acp') {
+      setTimeout(() => attachTerm(activeSid.value!), 0)
+    }
     beginReadEngagement(activeSid.value)
     fs.loadRecentFiles(activeSid.value).catch(() => {})
     loadSessionChanges(activeSid.value).catch(() => {})
@@ -1648,6 +1855,9 @@ function onDocumentClickForPopovers(e: MouseEvent) {
 }
 
 onUnmounted(() => {
+  document.removeEventListener('copy', invalidateTerminalCopy, true)
+  document.removeEventListener('cut', invalidateTerminalCopy, true)
+  window.removeEventListener('blur', invalidateTerminalCopy)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('keydown', onEscKey)
   mobileMedia.removeEventListener('change', onMobileMediaChange)
@@ -1703,6 +1913,16 @@ onUnmounted(() => {
       <button class="tb-icon-btn" @click="showProjectManager = true" title="Manage session projects" aria-label="Manage projects">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
         <span>Projects</span>
+      </button>
+      <span class="tb-sep"></span>
+      <!-- OSS 查看 — icon-only toggle: while on, s3:// links open the inline
+           preview. aria-label keeps the accessible name the span used to. -->
+      <button type="button" class="tb-icon-btn oss-toggle" :class="{ on: ossOn }"
+        :aria-pressed="ossOn" aria-label="OSS 查看" :disabled="ossBusy" title="OSS 查看"
+        @click="toggleOssReader">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
+        </svg>
       </button>
       <label v-if="filter === 'history'" class="archive-toggle" title="Include archived sessions in History and search">
         <input v-model="showArchived" type="checkbox" />
@@ -1797,6 +2017,14 @@ onUnmounted(() => {
             <span v-else>loading…</span>).
           </p>
         </section>
+        <section class="cf-field" v-if="form.terminalProfiles.value.length > 1">
+          <label class="cf-label" for="cf-profile">Session mode</label>
+          <select id="cf-profile" v-model="form.profileId.value" class="cf-select">
+            <option v-for="profile in form.terminalProfiles.value"
+              :key="profile.id" :value="profile.id">{{ profile.label }}</option>
+          </select>
+          <p class="cf-hint">Terminal mode uses the CLI's own interactive screen.</p>
+        </section>
         <section class="cf-field">
           <label class="cf-label" for="cf-project">Project</label>
           <div class="cf-row">
@@ -1852,6 +2080,18 @@ onUnmounted(() => {
             <option v-for="l in availableLaunchers" :key="l.id" :value="l.id">{{ l.label }}</option>
           </select>
           <p class="cf-hint" v-if="selectedLauncher?.caveat">{{ selectedLauncher.caveat }}</p>
+        </section>
+        <!-- Off by default: a backgrounded claude runs under Claude's own
+             daemon, where CSM's status and notifications cannot follow it. -->
+        <section class="cf-field" v-if="form.effectiveAgent.value === 'claude'">
+          <label class="cf-flag">
+            <input type="checkbox" v-model="form.allowBackground.value" />
+            <span class="cf-flag-name">Allow background mode</span>
+          </label>
+          <p class="cf-hint" v-if="form.allowBackground.value">
+            /background and Ctrl+B will hand the conversation to Claude's daemon.
+            CSM can't follow it there: status and notification text stop updating.
+          </p>
         </section>
         <section class="cf-field">
           <label class="cf-label" for="cf-argv">Command <span class="cf-optional">advanced</span></label>
@@ -2018,50 +2258,11 @@ onUnmounted(() => {
                       @keydown.enter.prevent="saveTitle"
                       @keydown.esc.prevent="cancelEditTitle"
                       @blur="saveTitle" placeholder="session title" autofocus />
-                    <span v-else class="name-wrap"
-                      @mouseenter="onTitleEnter"
-                      @mouseleave="onTitleLeave">
+                    <span v-else class="name-wrap">
                       <span class="name editable" @click="startEditTitle" title="Click to rename">
                         {{ activeSession.title || activeSession.id.slice(0, 8) }}
                         <span class="rename-hint">✎</span>
                       </span>
-                      <!-- Fullscreen-only details popover. Displayed on hover;
-                           windowed mode already surfaces most of this via the
-                           sidebar row so we skip it there to avoid noise. -->
-                      <div v-if="showTitleDetails && ui.isTerminalMaxed"
-                        class="title-details-popover"
-                        role="tooltip">
-                        <div class="tdp-row"><span class="tdp-k">id</span><span class="tdp-v mono">{{ activeSession.id }}</span></div>
-                        <div class="tdp-row"><span class="tdp-k">agent</span><span class="tdp-v mono">{{ activeSession.agent || activeSession.backend || 'claude' }}</span></div>
-                        <div v-if="activeSession.external_session_id" class="tdp-row">
-                          <span class="tdp-k">agent id</span>
-                          <span class="tdp-v mono">{{ activeSession.external_session_id }}</span>
-                        </div>
-                        <div class="tdp-row"><span class="tdp-k">status</span><span class="tdp-v mono">{{ activeSession.status }}</span></div>
-                        <div class="tdp-row"><span class="tdp-k">cwd</span><span class="tdp-v mono">{{ activeSession.cwd }}</span></div>
-                        <div class="tdp-row"><span class="tdp-k">started</span><span class="tdp-v mono">{{ fmtAbsTs(activeSession.started_at) }}</span></div>
-                        <div class="tdp-row"><span class="tdp-k">duration</span><span class="tdp-v mono">{{ sessionDuration() }}</span></div>
-                        <div v-if="activeSession.last_activity_ts" class="tdp-row">
-                          <span class="tdp-k">last activity</span>
-                          <span class="tdp-v mono">{{ fmtAbsTs(activeSession.last_activity_ts) }}</span>
-                        </div>
-                        <div v-if="activeSession.pid" class="tdp-row">
-                          <span class="tdp-k">pid</span>
-                          <span class="tdp-v mono">{{ activeSession.pid }}</span>
-                        </div>
-                        <div v-if="activeSession.exit_code != null" class="tdp-row">
-                          <span class="tdp-k">exit</span>
-                          <span class="tdp-v mono" :class="{ 'tdp-exit-nonzero': activeSession.exit_code !== 0 }">{{ activeSession.exit_code }}</span>
-                        </div>
-                        <div v-if="activeSession.current_tool" class="tdp-row">
-                          <span class="tdp-k">now</span>
-                          <span class="tdp-v mono">{{ activeSession.current_tool }}</span>
-                        </div>
-                        <div v-if="activeSession.last_assistant_msg" class="tdp-row tdp-row-block">
-                          <span class="tdp-k">last msg</span>
-                          <span class="tdp-v tdp-quote">{{ activeSession.last_assistant_msg.slice(0, 200) }}{{ activeSession.last_assistant_msg.length > 200 ? '…' : '' }}</span>
-                        </div>
-                      </div>
                     </span>
                     <span class="state mono">
                       {{ activeSession.cwd }}<span v-if="activeSession.pid"> · pid {{ activeSession.pid }}</span>
@@ -2070,18 +2271,68 @@ onUnmounted(() => {
                   <AgentBadge :agent="activeSession.agent || activeSession.backend || 'claude'" :compact="true" />
                   <span :class="['head-state-chip', stateTag(activeSession.status)]"
                     :title="`Agent/process state: ${activeSession.status}`">
-                    {{ activeSession.status === 'running' ? 'agent working'
-                      : activeSession.status === 'idle' || activeSession.status === 'waiting_input' ? 'waiting for input'
-                      : activeSession.status === 'waiting_auth' ? 'permission needed'
-                      : activeSession.status }}
+                    {{ sessionStatusLabel(activeSession.status) }}
                   </span>
-                  <span v-if="!activeSessionClosed && !activeSessionOrphaned"
+                  <span v-if="!activeSessionClosed && !activeSessionOrphaned && !activeSessionIsAcp"
                     class="head-connection-chip"
                     :class="terminalConnectionState"
                     :title="`Browser terminal connection: ${terminalConnectionState}`">
                     {{ terminalConnectionState }}
                   </span>
                 </div>
+              </template>
+              <template #fullscreen-details>
+                <button type="button" class="fs-active-summary"
+                  title="Current session status and details"
+                  :aria-expanded="showTitleDetails"
+                  @mouseenter="onTitleEnter"
+                  @mouseleave="onTitleLeave"
+                  @focus="onTitleEnter"
+                  @blur="onTitleLeave"
+                  @click="showTitleDetails = true">
+                  <span :class="['head-state-chip', stateTag(activeSession.status)]">
+                    {{ sessionStatusLabel(activeSession.status) }}
+                  </span>
+                  <span v-if="!activeSessionClosed && !activeSessionOrphaned && !activeSessionIsAcp"
+                    class="head-connection-chip"
+                    :class="terminalConnectionState">
+                    {{ terminalConnectionState }}
+                  </span>
+                  <div v-if="showTitleDetails"
+                    class="title-details-popover"
+                    role="tooltip">
+                    <div class="tdp-row"><span class="tdp-k">id</span><span class="tdp-v mono">{{ activeSession.id }}</span></div>
+                    <div class="tdp-row"><span class="tdp-k">agent</span><span class="tdp-v mono">{{ activeSession.agent || activeSession.backend || 'claude' }}</span></div>
+                    <div v-if="activeSession.external_session_id" class="tdp-row">
+                      <span class="tdp-k">agent id</span>
+                      <span class="tdp-v mono">{{ activeSession.external_session_id }}</span>
+                    </div>
+                    <div class="tdp-row"><span class="tdp-k">status</span><span class="tdp-v mono">{{ activeSession.status }}</span></div>
+                    <div class="tdp-row"><span class="tdp-k">cwd</span><span class="tdp-v mono">{{ activeSession.cwd }}</span></div>
+                    <div class="tdp-row"><span class="tdp-k">started</span><span class="tdp-v mono">{{ fmtAbsTs(activeSession.started_at) }}</span></div>
+                    <div class="tdp-row"><span class="tdp-k">duration</span><span class="tdp-v mono">{{ sessionDuration() }}</span></div>
+                    <div v-if="activeSession.last_activity_ts" class="tdp-row">
+                      <span class="tdp-k">last activity</span>
+                      <span class="tdp-v mono">{{ fmtAbsTs(activeSession.last_activity_ts) }}</span>
+                    </div>
+                    <div v-if="activeSession.pid" class="tdp-row">
+                      <span class="tdp-k">pid</span>
+                      <span class="tdp-v mono">{{ activeSession.pid }}</span>
+                    </div>
+                    <div v-if="activeSession.exit_code != null" class="tdp-row">
+                      <span class="tdp-k">exit</span>
+                      <span class="tdp-v mono" :class="{ 'tdp-exit-nonzero': activeSession.exit_code !== 0 }">{{ activeSession.exit_code }}</span>
+                    </div>
+                    <div v-if="activeSession.current_tool" class="tdp-row">
+                      <span class="tdp-k">now</span>
+                      <span class="tdp-v mono">{{ activeSession.current_tool }}</span>
+                    </div>
+                    <div v-if="activeSession.last_assistant_msg" class="tdp-row tdp-row-block">
+                      <span class="tdp-k">last msg</span>
+                      <span class="tdp-v tdp-quote">{{ activeSession.last_assistant_msg.slice(0, 200) }}{{ activeSession.last_assistant_msg.length > 200 ? '…' : '' }}</span>
+                    </div>
+                  </div>
+                </button>
               </template>
               <template #extra-actions>
                 <label v-if="!activeSessionClosed && groupBy === 'project'" class="proj-picker"
@@ -2158,11 +2409,21 @@ onUnmounted(() => {
             </TerminalToolbar>
           </div>
 
+          <div v-if="activeSessionIsAcp" class="state-card tone-neutral">
+            <p>This historical session used ACP. Resume OpenCode to continue in its native terminal.</p>
+            <div v-if="activeSessionClosed" class="acp-ended-actions">
+              <span>Session {{ activeSession.status }}</span>
+              <button v-if="activeSessionResumable" type="button"
+                :disabled="isResuming(activeSession.id)" @click="resumeSession(activeSession.id)">
+                {{ isResuming(activeSession.id) ? 'Resuming…' : '▶ Resume in fresh PTY' }}
+              </button>
+            </div>
+          </div>
           <!-- Ended (exited / crashed) and Orphaned states share the
                .state-card primitive from style.css. Same shape as file
                preview state cards — one visual language across all "no
                live PTY" surfaces. -->
-          <div v-if="activeSessionClosed" class="ended-session">
+          <div v-else-if="activeSessionClosed" class="ended-session">
           <div class="state-card tone-neutral ended-summary">
             <div class="state-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -2271,8 +2532,7 @@ onUnmounted(() => {
                     <button class="mobile-key paste-key" @mousedown.prevent @click="pasteFromClipboard" title="Paste from clipboard">Paste</button>
                   </div>
                   <span class="key-hints">
-                    <span class="hint hint-clip mono"
-                      :class="{ warn: pasteHintWarn }" :title="pasteHintTitle">
+                    <span class="hint hint-clip mono" :title="pasteHintTitle">
                       {{ clipHintText }}
                     </span>
                   </span>
@@ -2299,6 +2559,9 @@ onUnmounted(() => {
 
 <style scoped>
 .sess-page { display: flex; flex-direction: column; height: 100%; }
+.acp-host { min-height: 0; flex: 1; display: flex; flex-direction: column; }
+.acp-ended-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--border); font-size: 12px; }
+.acp-ended-actions button { border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px; background: var(--card); color: var(--ink); cursor: pointer; }
 .tab-count {
   display: inline-flex; min-width: 17px; height: 17px;
   align-items: center; justify-content: center;
@@ -2340,6 +2603,17 @@ onUnmounted(() => {
   margin-left: auto; color: var(--ink-mute); white-space: nowrap;
 }
 .archive-toggle input { margin: 0; }
+
+/* OSS 查看 switch. ON borrows the running-tag pastel green (the reader is a
+   live service, same signal as a `.tag.running` session). Specificity beats
+   the global `.sess-page > .toolbar-sub .tb-icon-btn:hover` card swap on
+   purpose — a running service must not look un-set just because the pointer
+   is on it. */
+.sess-page .toolbar-sub .tb-icon-btn.oss-toggle.on {
+  color: var(--pastel-green-fg);
+  background: var(--pastel-green-bg);
+  border-color: color-mix(in srgb, var(--pastel-green-fg) 30%, transparent);
+}
 
 /* Create modal */
 .modal-backdrop {
@@ -2565,7 +2839,7 @@ onUnmounted(() => {
 }
 .sess-active-head.fs-mode {
   gap: 6px; padding: 8px 12px 8px 16px;
-  overflow: hidden;
+  overflow: visible;
 }
 /* Identity block = icon + two-line stack (title over cwd meta). */
 .head-identity {
@@ -2594,11 +2868,28 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .head-state-chip.running { color: var(--pastel-blue-fg); background: var(--pastel-blue-bg); }
+.head-state-chip.idle { color: var(--pastel-green-fg); background: var(--pastel-green-bg); }
 .head-state-chip.waiting { color: var(--pastel-yellow-fg); background: var(--pastel-yellow-bg); }
+.head-state-chip.orphaned { color: var(--pastel-yellow-fg); background: var(--pastel-yellow-bg); }
 .head-state-chip.crashed { color: var(--pastel-red-fg); background: var(--pastel-red-bg); }
 .head-connection-chip.connected { color: var(--pastel-green-fg); background: var(--pastel-green-bg); }
 .head-connection-chip.reconnecting,
 .head-connection-chip.connecting { color: var(--pastel-yellow-fg); background: var(--pastel-yellow-bg); }
+.fs-active-summary {
+  position: relative;
+  display: inline-flex; align-items: center; gap: 6px;
+  flex: 0 0 auto;
+  padding: 0; border: 0; border-radius: 0;
+  background: transparent; box-shadow: none;
+  cursor: help;
+}
+.fs-active-summary:hover { background: transparent; box-shadow: none; transform: none; }
+.fs-active-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+.fs-active-summary .title-details-popover { left: auto; right: 0; }
 .sess-active-head .name-wrap { position: relative; display: inline-block; }
 .sess-active-head .name {
   font-family: 'Newsreader', serif; font-weight: 500; font-size: 17px;
@@ -2608,8 +2899,8 @@ onUnmounted(() => {
 .sess-active-head .name.editable:hover { background: var(--canvas); }
 .sess-active-head .name.editable .rename-hint { opacity: 0; margin-left: 4px; color: var(--ink-mute); font-size: 12px; }
 .sess-active-head .name.editable:hover .rename-hint { opacity: 1; }
-/* Fullscreen title-details popover. Non-modal; hover-only. Positioned
-   below the title with a small offset. Content is a compact k/v table
+/* Fullscreen title-details popover. Non-modal; opens on hover, focus or tap.
+   Positioned below the status summary with a small offset. Content is a compact k/v table
    (Geist Mono values, muted keys) so it reads as a "quick facts" card
    rather than a modal. Elevated with shadow-md so it's clearly above
    the terminal underneath but not a full backdrop. */

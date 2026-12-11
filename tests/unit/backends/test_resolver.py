@@ -92,6 +92,23 @@ def test_invalid_explicit_does_not_fall_through_to_user_default(registry):
         )
 
 
+def test_explicit_catalogue_cli_refreshes_after_late_install(registry, monkeypatch):
+    late = FakeAdapter("latecli")
+
+    def refresh(target):
+        target.register(late)
+        return ["latecli"]
+
+    monkeypatch.setattr("csm.backends.refresh_catalogue_adapters", refresh)
+    got = resolve_agent(
+        explicit="latecli",
+        context_default=None,
+        user_default="claude",
+        registry=registry,
+    )
+    assert got == "latecli"
+
+
 # ---------------------------------------------------------------------------
 # Context default NOT validated (module docstring contract)
 # ---------------------------------------------------------------------------
@@ -100,8 +117,8 @@ def test_invalid_explicit_does_not_fall_through_to_user_default(registry):
 def test_context_default_pass_through_even_if_unknown(registry):
     """context_default may come from a stale workflow YAML; we don't validate.
 
-    Callers that care about validity should probe separately. This keeps
-    resolver a pure function of its 4 inputs.
+    Callers that care about validity should probe separately. Catalogue
+    refresh applies only to an explicit missing name.
     """
     got = resolve_agent(
         explicit=None,

@@ -5,14 +5,16 @@ Per-session state held in memory; Session row in SQLite is the durable record.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -23,9 +25,15 @@ from csm.adapters.claude_subprocess import PtyHandle
 from csm.config import settings as _settings
 from csm.core.event_stream import EventStream
 from csm.core.events import Event, EventType
-from csm.models import Session
+from csm.models import Conversation, ConversationItem, RuntimeBinding, Session
 from csm.models.session import SessionStatus, SessionType
 from csm.modules.session_manager.ring_buffer import RingBuffer
+from csm.runtime.acp_interactions import AcpInteractionBroker
+from csm.runtime.acp_runtime import AcpConversationRuntime
+from csm.runtime.acp_session import session_reopen_method
+from csm.runtime.contracts import ControlKind, RuntimeProfile
+from csm.runtime.legacy import legacy_profile_for_adapter
+from csm.runtime.store import ConversationStore
 from csm.utils.time import now_utc_naive
 
 
@@ -83,6 +91,8 @@ class _LiveSession:
     channels: dict[Any, _WsChannel] = field(default_factory=dict)
     reader_task: asyncio.Task | None = None
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Keep a redraw's temporary size + restoration atomic across viewers.
+    resize_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # True after the reader has been unregistered from the asyncio selector.
     # Used to make the unregister call idempotent so both the reader-loop
     # `finally` block and the `_terminate` path can call it — whichever fires
@@ -124,6 +134,7 @@ class SessionManager:
         claude_argv: list[str] | None = None,
         hooks_base_url: str | None = None,
         proxy_env: dict[str, str] | None = None,
+        conversation_store: ConversationStore | None = None,
     ):
         self._sm = sessionmaker
         self._es = event_stream
@@ -156,7 +167,13 @@ class SessionManager:
         # `create_session` had to hold two mutually exclusive paths in
         # their head. Tests now build a registry like production does.
         self._registry = adapter_registry
+        self.conversation_store = conversation_store or ConversationStore(sessionmaker)
         self._live: dict[str, _LiveSession] = {}
+        self._acp_live: dict[str, AcpConversationRuntime] = {}
+        self._acp_opening: dict[str, asyncio.Task] = {}
+        self._acp_brokers: dict[str, AcpInteractionBroker] = {}
+        self._acp_watchers: dict[str, asyncio.Task[None]] = {}
+        self._acp_prompt_tasks: dict[str, set[asyncio.Task]] = {}
         self._lock = asyncio.Lock()
         self._stopping = False
         # Sessions the user asked us to stop (via stop_session / kill_session /
@@ -178,7 +195,9 @@ class SessionManager:
         # (or two tabs hitting the same button) can't spawn two PTYs racing on
         # the same JSONL. Entries are popped in the resume handler's `finally`
         # so this dict does not grow unbounded on a long-lived process.
-        self._resume_locks: dict[str, asyncio.Lock] = {}
+        # A waiter keeps its lock alive; an unused lock vanishes without a
+        # pop that could let a third concurrent resume bypass the queue.
+        self._resume_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     # ---- proxy env ----
     @property
@@ -300,6 +319,22 @@ class SessionManager:
                     "session shutdown gather timed out; %d finalizers still pending",
                     len(finalizers),
                 )
+        opening = tuple(self._acp_opening.values())
+        for task in opening:
+            task.cancel()
+        if opening:
+            await asyncio.gather(*opening, return_exceptions=True)
+        # ACP close may spend several seconds draining its stdio tasks. Wait
+        # for those owners before lifespan disposes the shared SQLite engine.
+        if self._acp_live:
+            await asyncio.gather(*(
+                self.kill_session(sid) for sid in tuple(self._acp_live)
+            ), return_exceptions=True)
+        if self._acp_prompt_tasks:
+            await asyncio.gather(*(
+                task for tasks in tuple(self._acp_prompt_tasks.values())
+                for task in tuple(tasks)
+            ), return_exceptions=True)
 
     # Kept as a class-level attribute (property-style) for back-compat with
     # tests / callers reading `SessionManager._ACTIVITY_FLUSH_INTERVAL_SEC`.
@@ -443,6 +478,11 @@ class SessionManager:
         resume_from: str | None = None,
         agent: str = "claude",
         launcher: str | None = None,
+        allow_background: bool = False,
+        conversation_id: str | None = None,
+        runtime_epoch: int | None = None,
+        runtime_profile: RuntimeProfile | None = None,
+        on_acp_placeholder: Callable[[str], None] | None = None,
     ) -> Session:
         """Spawn a Claude (or `argv`-overridden) PTY child and persist a Session row.
 
@@ -458,14 +498,15 @@ class SessionManager:
             run_id: when set, the Run row in the Automation module links back
                 via this id (`Session.associated_run_id`).
             argv: process command line; defaults to the constructor's
-                `claude_argv` (`["claude"]` in production, `["bash","-i"]` in tests).
+                `claude_argv` for Claude, or the adapter's `default_argv()`
+                for a fresh Codex session.
             env: environment dict; inherits current process env when None.
             launcher: optional catalogue launcher id (e.g. "stepcode") whose
                 prefix wraps the adapter's argv. Applied AFTER `build_argv`
                 so the adapter still injects its managed sandbox / permission
-                / reasoning flags — prefixing beforehand makes the adapter see
+                flags — prefixing beforehand makes the adapter see
                 a foreign argv[0] and fall back to strict pass-through, which
-                silently drops all of them.
+                silently drops those flags.
 
         Returns:
             The persisted `Session` ORM row, with `status=RUNNING` and `pid`
@@ -491,6 +532,7 @@ class SessionManager:
         if (
             initial_prompt is None
             and type == SessionType.INTERACTIVE
+            and resume_from is None
         ):
             try:
                 from csm.models import UserPreference
@@ -522,17 +564,33 @@ class SessionManager:
                 # and fall through to the no-prompt path.
                 log.exception("default_session_prompt lookup failed sid=%s", sid)
 
+        if runtime_profile is not None and runtime_profile.control is ControlKind.ACP:
+            if launcher or argv or extra_claude_args:
+                raise ValueError("ACP profiles do not accept PTY argv, launchers, or Claude flags")
+            return await self._create_acp_session(
+                sid=sid, cwd=cwd, type=type, title=title,
+                initial_prompt=initial_prompt, run_id=run_id, env=env,
+                agent=agent, resume_from=resume_from,
+                conversation_id=conversation_id, runtime_epoch=runtime_epoch,
+                runtime_profile=runtime_profile,
+                on_placeholder=on_acp_placeholder,
+            )
+
         # Default argv depends on adapter. Claude keeps the constructor-level
         # override (`self._claude_argv`, driven by `settings.claude_argv` for
-        # test/dev bash substitution). Codex uses a fresh `["codex"]` unless
-        # the caller passed an explicit argv (again: tests may substitute
-        # `["bash", "-i"]`).
+        # test/dev bash substitution). A fresh Codex session uses the
+        # adapter-declared default, including its model. Resume leaves the
+        # model unset so Codex can continue with the original session model.
+        # Explicit argv (including test/dev `["bash", "-i"]`) wins.
         if argv:
             argv = list(argv)
         elif agent == "codex":
-            argv = ["codex"]
-        else:
+            argv = (["codex"] if resume_from
+                    else self._registry.get(agent).default_argv().split())
+        elif agent == "claude":
             argv = list(self._claude_argv)
+        else:
+            argv = self._registry.get(agent).default_argv().split()
         # Caller-supplied extras (e.g. AgentConversationManager passing
         # --disallowedTools Skill for skill-disabled agents) are appended ONLY
         # when the underlying binary is claude; test/bash mode silently drops
@@ -545,6 +603,8 @@ class SessionManager:
         # `registry.get` verbatim, so the API layer's 400 handler sees the real
         # message.
         adapter = self._registry.get(agent)
+        if runtime_profile is None:
+            runtime_profile = legacy_profile_for_adapter(adapter)
         # Starts as None, NOT `resume_from`: `argv_result.session_id` below is
         # the single source of truth, and every adapter reports the id it
         # actually used (claude mirrors `resume_from`, codex likewise). Seeding
@@ -574,15 +634,22 @@ class SessionManager:
         from csm.backends.base import Capability
         if Capability.HOOKS in adapter.capabilities:
             build_kwargs["hooks_base_url"] = hooks_url
+        if "spawn_env" in inspect.signature(adapter.build_argv).parameters:
+            build_kwargs["spawn_env"] = self._build_spawn_env(env, allow_background=allow_background)
+        if "managed_session_id" in inspect.signature(adapter.build_argv).parameters:
+            build_kwargs["managed_session_id"] = sid
         # BEFORE build_argv consumes it: `argv` still carries the user's
         # opt-out marker at this point.
         self._pretrust_workspace(adapter, argv, cwd)
-        argv_result = adapter.build_argv(
+        argv_result = await asyncio.to_thread(
+            adapter.build_argv,
             base_argv=argv,
             cwd=cwd,
             **build_kwargs,
         )
         argv = argv_result.argv
+        if argv_result.env:
+            env = {**(env if env is not None else os.environ), **argv_result.env}
         # Launcher decoration, deliberately AFTER build_argv: the adapter has
         # already injected its managed flags into `argv`, and the launcher only
         # prefixes them. Raises LauncherError (400 upstream) rather than
@@ -615,7 +682,252 @@ class SessionManager:
             prompt_via_argv=prompt_via_argv,
             adapter=adapter,
             launcher=launcher,
+            allow_background=allow_background,
+            conversation_id=conversation_id,
+            runtime_epoch=runtime_epoch,
+            runtime_profile=runtime_profile,
         )
+
+    async def _create_acp_session(
+        self, *, sid: str, cwd: str, type: SessionType,
+        title: str | None, initial_prompt: str | None, run_id: str | None,
+        env: dict[str, str] | None, agent: str, resume_from: str | None,
+        conversation_id: str | None, runtime_epoch: int | None,
+        runtime_profile: RuntimeProfile,
+        on_placeholder: Callable[[str], None] | None = None,
+    ) -> Session:
+        """Bind one catalogue ACP command to the normal Session lifecycle."""
+        if self._stopping:
+            raise RuntimeError("session manager is shutting down")
+        if not Path(cwd).is_dir():
+            raise FileNotFoundError(cwd)
+        if "{bin}" in runtime_profile.command:
+            raise ValueError("ACP command must have a resolved executable")
+        spawn_env = self._build_spawn_env(env)
+        await self._insert_placeholder_row(
+            sid=sid, cwd=cwd, type=type, title=title, run_id=run_id,
+            external_sid=resume_from, agent=agent, conversation_id=conversation_id,
+            runtime_epoch=runtime_epoch, runtime_profile=runtime_profile,
+        )
+        async with self._sm() as db:
+            binding = await db.scalar(select(RuntimeBinding).where(
+                RuntimeBinding.session_id == sid
+            ))
+            assert binding is not None
+            binding_id = binding.id
+            conversation_id = binding.conversation_id
+            runtime_epoch = binding.runtime_epoch
+
+        async def register_broker(broker: AcpInteractionBroker) -> None:
+            self._acp_brokers[sid] = broker
+
+        async def pending_interaction(_interaction) -> None:
+            await self._set_acp_status(
+                sid, SessionStatus.WAITING_AUTH,
+                when={SessionStatus.STARTING, SessionStatus.RUNNING, SessionStatus.IDLE},
+            )
+
+        runtime: AcpConversationRuntime | None = None
+        opening_task = asyncio.current_task()
+        if opening_task is not None:
+            self._acp_opening[sid] = opening_task
+        try:
+            if on_placeholder is not None:
+                on_placeholder(sid)
+            runtime = await AcpConversationRuntime.open(
+                runtime_profile.command,
+                cwd=cwd, store=self.conversation_store,
+                conversation_id=conversation_id, binding_id=binding_id,
+                runtime_epoch=runtime_epoch, external_session_id=resume_from,
+                env=spawn_env, on_interactions_ready=register_broker,
+                on_pending_interaction=pending_interaction,
+            )
+            async with self._sm() as db:
+                row = await db.get(Session, sid)
+                binding = await db.get(RuntimeBinding, binding_id)
+                assert row is not None and binding is not None
+                row.pid = runtime.pid
+                row.external_session_id = runtime.session_id
+                row.status = SessionStatus.IDLE
+                binding.protocol_version = str(runtime.session.protocol_version)
+                # Only strip `resume` when the agent can reopen NOTHING. Keying
+                # this on `loadSession` alone used to be equivalent, but an
+                # agent may reopen via the newer `sessionCapabilities.resume`
+                # without advertising `loadSession` — DeepSeek Harness is
+                # exactly that case, and the old check quietly turned its
+                # working resume into a dead button.
+                if session_reopen_method(runtime.session.agent_capabilities) is None:
+                    binding.feature_snapshot = [
+                        feature for feature in binding.feature_snapshot
+                        if feature != "resume"
+                    ]
+                try:
+                    await db.commit()
+                except IntegrityError as exc:
+                    await db.rollback()
+                    raise ClaudeSessionIdConflict(runtime.session_id) from exc
+            self._acp_live[sid] = runtime
+            self._acp_watchers[sid] = asyncio.create_task(
+                self._watch_acp(sid, runtime)
+            )
+            if initial_prompt:
+                await self.submit_acp_prompt(
+                    sid, initial_prompt, client_msg_id=str(uuid.uuid4())
+                )
+            row = await self.get_session(sid)
+            assert row is not None
+            return row
+        except BaseException as exc:
+            self._acp_brokers.pop(sid, None)
+            if runtime is not None:
+                await runtime.close()
+            async with self._sm() as db:
+                row = await db.get(Session, sid)
+                if row is not None:
+                    row.status = (
+                        SessionStatus.EXITED if sid in self._user_stopped
+                        else SessionStatus.CRASHED
+                    )
+                    row.ended_at = now_utc_naive()
+                    await db.commit()
+            self._user_stopped.discard(sid)
+            if isinstance(exc, asyncio.CancelledError):
+                from csm.runtime.acp_client import AcpProcessExited
+                raise AcpProcessExited("ACP startup cancelled") from exc
+            raise
+        finally:
+            self._acp_opening.pop(sid, None)
+
+    async def _watch_acp(self, sid: str, runtime: AcpConversationRuntime) -> None:
+        exit_code: int | None = None
+        failed = False
+        try:
+            exit_code = await runtime.session.client.wait()
+        except Exception:
+            failed = True
+            log.exception("ACP runtime exited with transport error sid=%s", sid)
+            exit_code = runtime.session.client.returncode
+        finally:
+            try:
+                await runtime.close()
+            except Exception:
+                failed = True
+                log.exception("ACP runtime close failed sid=%s", sid)
+            crashed = (failed or (exit_code is not None and exit_code != 0))
+            if sid in self._user_stopped:
+                crashed = False
+                self._user_stopped.discard(sid)
+            external_id: str | None = None
+            try:
+                async with self._sm() as db:
+                    row = await db.get(Session, sid)
+                    if row is not None:
+                        row.status = SessionStatus.CRASHED if crashed else SessionStatus.EXITED
+                        row.exit_code = exit_code
+                        row.ended_at = now_utc_naive()
+                        external_id = row.external_session_id
+                        await db.commit()
+            except Exception:
+                log.exception("ACP finalize DB update failed sid=%s", sid)
+            try:
+                await self._es.emit(Event(
+                    type=EventType.SESSION_CRASHED if crashed else EventType.SESSION_ENDED,
+                    ts=datetime.now(UTC), session_id=external_id,
+                    project_path=None,
+                    payload={"csm_session_id": sid, "exit_code": exit_code},
+                ))
+            except Exception:
+                log.exception("ACP lifecycle event failed sid=%s", sid)
+            self._acp_brokers.pop(sid, None)
+            self._acp_live.pop(sid, None)
+            self._acp_watchers.pop(sid, None)
+
+    async def submit_acp_prompt(
+        self, sid: str, text: str, *, client_msg_id: str
+    ) -> dict[str, Any]:
+        runtime = self._acp_live.get(sid)
+        if runtime is None:
+            raise ValueError("ACP session is not live")
+        receipt, task = await runtime.submit_prompt(text, client_msg_id=client_msg_id)
+        if task is not None:
+            await self._set_acp_status(
+                sid, SessionStatus.RUNNING,
+                when={SessionStatus.IDLE, SessionStatus.WAITING_INPUT},
+            )
+            pending = self._acp_prompt_tasks.setdefault(sid, set())
+
+            async def observe_prompt() -> None:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    log.exception("ACP prompt failed sid=%s", sid)
+                finally:
+                    await self._refresh_acp_preview(
+                        sid, runtime.projection.conversation_id
+                    )
+                    if len(pending) == 1:
+                        await self._set_acp_status(
+                            sid, SessionStatus.IDLE,
+                            when={SessionStatus.RUNNING, SessionStatus.WAITING_AUTH},
+                        )
+
+            observer = asyncio.create_task(observe_prompt())
+            pending.add(observer)
+
+            def finished(done: asyncio.Task) -> None:
+                pending.discard(done)
+                if not pending:
+                    self._acp_prompt_tasks.pop(sid, None)
+
+            observer.add_done_callback(finished)
+        return receipt
+
+    def acp_broker(self, sid: str) -> AcpInteractionBroker | None:
+        return self._acp_brokers.get(sid)
+
+    def acp_runtime(self, sid: str) -> AcpConversationRuntime | None:
+        return self._acp_live.get(sid)
+
+    async def _set_acp_status(
+        self, sid: str, target: SessionStatus, *, when: set[SessionStatus]
+    ) -> None:
+        try:
+            async with self._sm() as db:
+                row = await db.get(Session, sid)
+                if row is not None and row.status in when:
+                    row.status = target
+                    row.last_activity_ts = now_utc_naive()
+                    await db.commit()
+        except Exception:
+            log.exception("ACP status update failed sid=%s target=%s", sid, target)
+
+    async def acp_interaction_answered(self, sid: str) -> None:
+        await self._set_acp_status(
+            sid, SessionStatus.RUNNING, when={SessionStatus.WAITING_AUTH}
+        )
+
+    async def _refresh_acp_preview(self, sid: str, conversation_id: str) -> None:
+        try:
+            async with self._sm() as db:
+                preview = await db.scalar(
+                    select(ConversationItem.preview_text)
+                    .where(
+                        ConversationItem.conversation_id == conversation_id,
+                        ConversationItem.kind == "message",
+                        ConversationItem.role == "assistant",
+                        ConversationItem.preview_text.is_not(None),
+                    )
+                    .order_by(ConversationItem.ordinal.desc())
+                    .limit(1)
+                )
+                row = await db.get(Session, sid)
+                if row is not None and preview:
+                    row.last_assistant_msg = preview
+                    await db.commit()
+        except Exception:
+            log.exception("ACP preview refresh failed sid=%s", sid)
 
     async def _commit_and_spawn(
         self,
@@ -633,6 +945,10 @@ class SessionManager:
         prompt_via_argv: bool,
         adapter=None,
         launcher: str | None = None,
+        allow_background: bool = False,
+        conversation_id: str | None = None,
+        runtime_epoch: int | None = None,
+        runtime_profile: RuntimeProfile,
     ) -> Session:
         """Commit the session row BEFORE spawning, then spawn.
 
@@ -650,12 +966,16 @@ class SessionManager:
         `adapter` is optional; when it declares POST_SPAWN_BIND, a background
         task resolves the per-session artifact into `Session.rollout_path`.
         """
-        spawn_env = self._build_spawn_env(env)
+        spawn_env = self._build_spawn_env(env, allow_background=allow_background)
         await self._insert_placeholder_row(
             sid=sid, cwd=cwd, type=type, title=title, run_id=run_id,
             external_sid=external_sid, agent=agent, launcher=launcher,
+            allow_background=allow_background,
+            conversation_id=conversation_id,
+            runtime_epoch=runtime_epoch,
+            runtime_profile=runtime_profile,
         )
-        await self._snapshot_adapter_artifacts(adapter, sid)
+        await self._snapshot_adapter_artifacts(adapter, sid, external_sid)
         pty = await self._spawn_or_drop_placeholder(sid, argv, cwd, spawn_env, adapter)
         await self._register_live_session(sid, pty)
         await self._stamp_pid_and_promote(sid, pty)
@@ -668,7 +988,9 @@ class SessionManager:
 
         return await self.get_session(sid)  # type: ignore[return-value]
 
-    def _build_spawn_env(self, env: dict[str, str] | None) -> dict[str, str]:
+    def _build_spawn_env(
+        self, env: dict[str, str] | None, *, allow_background: bool = False
+    ) -> dict[str, str]:
         """Environment for the child process.
 
         Two non-obvious adjustments, both required for CSM to see the session
@@ -687,6 +1009,13 @@ class SessionManager:
         write that EventStream tails for ALL session detection. Strip the
         marker and force persistence so this holds however CSM was started.
         (No-op for codex, which ignores both vars.)
+
+        Background mode — unless the session opted in, claude is spawned with
+        CLAUDE_CODE_DISABLE_AGENT_VIEW=1. A backgrounded conversation continues
+        in a daemon-owned process with none of our hooks and a transcript no
+        row is bound to, so the row reads "waiting for input" while it works
+        and notification bodies never arrive. Opting in also drops an inherited
+        value, so the choice made in the UI is the one that holds.
         """
         spawn_env = dict(env) if env is not None else dict(os.environ)
         # Sniffed proxy vars layer UNDER what we already have:
@@ -699,6 +1028,10 @@ class SessionManager:
         spawn_env["no_proxy"] = merged  # some HTTP clients only honour lowercase
         spawn_env.pop("CLAUDE_CODE_CHILD_SESSION", None)
         spawn_env["CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"] = "1"
+        if allow_background:
+            spawn_env.pop("CLAUDE_CODE_DISABLE_AGENT_VIEW", None)
+        else:
+            spawn_env["CLAUDE_CODE_DISABLE_AGENT_VIEW"] = "1"
         return spawn_env
 
     async def _insert_placeholder_row(
@@ -712,6 +1045,10 @@ class SessionManager:
         external_sid: str | None,
         agent: str,
         launcher: str | None = None,
+        allow_background: bool = False,
+        conversation_id: str | None = None,
+        runtime_epoch: int | None = None,
+        runtime_profile: RuntimeProfile,
     ) -> None:
         """Step 1 — commit a STARTING row with no pid, before any subprocess.
 
@@ -723,9 +1060,56 @@ class SessionManager:
         # rename via PATCH — so later claude ai-title emissions don't overwrite
         # it. PATCH title="" releases the field back to external sync.
         title_manual = bool(title and title.strip())
+        if runtime_epoch is not None and runtime_epoch < 1:
+            raise ValueError("runtime_epoch must be positive")
         try:
             async with self._sm() as db:
-                db.add(Session(
+                conversation: Conversation | None = None
+                if conversation_id is None:
+                    conversation = Conversation(
+                        title=title,
+                        title_manual=title_manual,
+                    )
+                    db.add(conversation)
+                    await db.flush()
+                    conversation_id = conversation.id
+                    runtime_epoch = 1
+                else:
+                    conversation = await db.get(Conversation, conversation_id)
+                    if conversation is None:
+                        raise ValueError(
+                            f"conversation does not exist: {conversation_id}"
+                        )
+                    active_binding = await db.scalar(
+                        select(RuntimeBinding.id)
+                        .join(Session, Session.id == RuntimeBinding.session_id)
+                        .where(
+                            RuntimeBinding.conversation_id == conversation_id,
+                            Session.superseded_by.is_(None),
+                            Session.status.in_([
+                                SessionStatus.STARTING,
+                                SessionStatus.RUNNING,
+                                SessionStatus.IDLE,
+                                SessionStatus.WAITING_INPUT,
+                                SessionStatus.WAITING_AUTH,
+                                SessionStatus.ORPHANED,
+                            ]),
+                        )
+                        .limit(1)
+                    )
+                    if active_binding is not None:
+                        raise ValueError(
+                            "conversation already has an active runtime binding"
+                        )
+                    if runtime_epoch is None:
+                        latest = await db.scalar(
+                            select(func.max(RuntimeBinding.runtime_epoch)).where(
+                                RuntimeBinding.conversation_id == conversation_id
+                            )
+                        )
+                        runtime_epoch = int(latest or 0) + 1
+
+                session = Session(
                     id=sid,
                     title=title,
                     title_manual=title_manual,
@@ -737,6 +1121,21 @@ class SessionManager:
                     external_session_id=external_sid,
                     agent=agent,
                     launcher=launcher,
+                    allow_background=allow_background,
+                )
+                db.add(session)
+                db.add(RuntimeBinding(
+                    conversation_id=conversation_id,
+                    session_id=sid,
+                    runtime_epoch=runtime_epoch,
+                    profile_id=runtime_profile.id,
+                    profile_schema_version=runtime_profile.schema_version,
+                    control_kind=runtime_profile.control.value,
+                    event_kind=runtime_profile.events.value,
+                    command_snapshot=list(runtime_profile.command),
+                    feature_snapshot=sorted(
+                        feature.value for feature in runtime_profile.features
+                    ),
                 ))
                 try:
                     await db.commit()
@@ -749,20 +1148,33 @@ class SessionManager:
             log.exception("create_session placeholder insert failed sid=%s", sid)
             raise
 
-    async def _snapshot_adapter_artifacts(self, adapter, sid: str) -> None:
+    async def _snapshot_adapter_artifacts(
+        self, adapter, sid: str, expect_external_id: str | None = None
+    ) -> None:
         """Baseline the adapter's artifact directory immediately before spawn.
 
         Must happen here and not inside the later background bind task: codex
         creates its rollout file so quickly that a baseline taken afterwards
         already contains it, and the new file gets misclassified as pre-existing.
+
+        `expect_external_id` is non-None only for a resume, and it is what lets
+        the binder accept a rollout that already existed — see the codex
+        adapter. Passed only to hooks that declare the parameter, because the
+        hook is duck-typed (`getattr`) and older ones take just the sid.
         """
         if adapter is None:
             return
         prepare_bind = getattr(adapter, "prepare_post_spawn_bind", None)
         if not callable(prepare_bind):
             return
+        args: tuple[Any, ...] = (sid,)
         try:
-            await asyncio.to_thread(prepare_bind, sid)
+            if "expect_external_id" in inspect.signature(prepare_bind).parameters:
+                args = (sid, expect_external_id)
+        except (TypeError, ValueError):
+            pass
+        try:
+            await asyncio.to_thread(prepare_bind, *args)
         except Exception:
             log.exception("prepare_post_spawn_bind failed sid=%s", sid)
 
@@ -786,7 +1198,30 @@ class SessionManager:
                 async with self._sm() as db:
                     stale = await db.get(Session, sid)
                     if stale is not None:
+                        binding = await db.scalar(
+                            select(RuntimeBinding).where(
+                                RuntimeBinding.session_id == sid
+                            )
+                        )
+                        conversation_id = (
+                            binding.conversation_id if binding is not None else None
+                        )
+                        if binding is not None:
+                            await db.delete(binding)
                         await db.delete(stale)
+                        await db.flush()
+                        if conversation_id is not None:
+                            remaining = await db.scalar(
+                                select(func.count(RuntimeBinding.id)).where(
+                                    RuntimeBinding.conversation_id == conversation_id
+                                )
+                            )
+                            if not remaining:
+                                conversation = await db.get(
+                                    Conversation, conversation_id
+                                )
+                                if conversation is not None:
+                                    await db.delete(conversation)
                         await db.commit()
             except Exception:
                 log.exception(
@@ -850,6 +1285,61 @@ class SessionManager:
         except Exception:
             log.exception("post_spawn_bind scheduling failed sid=%s", sid)
 
+    async def _bind_is_ours(self, db, row, external_id: str) -> bool:
+        """Is `external_id` this row's own transcript, or someone else's?
+
+        The adapter discovers a transcript by looking at a directory; only the
+        DB knows who already owns what, so this is the half it cannot do.
+
+        Two ways a discovery is wrong, and the second is the one that bit:
+
+        1. The row already names a DIFFERENT thread. It got that id from
+           `--resume`, so a discovery that disagrees found a neighbour, and
+           its `artifact_path` is about that neighbour too — which is why the
+           caller drops the whole bind rather than just this field. One row in
+           the corpus carries a rollout_path and an external_session_id
+           belonging to two different codex threads, written by two paths that
+           each thought the other field was fine.
+
+        2. Some other row already holds the id. `ux_session_external_sid_active`
+           is a PARTIAL index over live statuses, so it only refuses a second
+           claim while the first holder is live — and the holder here is
+           typically ORPHANED: the backend restarted, its rows went orphaned,
+           and the codex processes kept running and kept appending. The index
+           lets that through; this does not.
+
+        Any status, then, not just live ones — a dead row's transcript is
+        still its transcript, and handing it to a new session is what makes a
+        brand-new chat open full of somebody else's conversation.
+        """
+        own = row.external_session_id
+        if own:
+            if own == external_id:
+                return True
+            log.warning(
+                "post_spawn_bind sid=%s: discovered external_id=%s but the row "
+                "already owns %s — ignoring the whole bind",
+                row.id, external_id, own,
+            )
+            return False
+        stmt = (
+            select(Session.id)
+            .where(
+                Session.external_session_id == external_id,
+                Session.id != row.id,
+            )
+            .limit(1)
+        )
+        holder = (await db.execute(stmt)).scalars().first()
+        if holder is None:
+            return True
+        log.warning(
+            "post_spawn_bind sid=%s: external_id=%s already belongs to session %s "
+            "— leaving this row unbound rather than sharing a transcript",
+            row.id, external_id, holder,
+        )
+        return False
+
     async def _post_spawn_bind(self, sid: str, cwd: str, adapter) -> None:
         """Run adapter.post_spawn_bind, persist the discovered id + artifact path.
 
@@ -893,6 +1383,8 @@ class SessionManager:
             async with self._sm() as db:
                 row = await db.get(Session, sid)
                 if row is None:
+                    return
+                if external_id and not await self._bind_is_ours(db, row, external_id):
                     return
                 dirty = False
                 if external_id and not row.external_session_id:
@@ -1008,11 +1500,26 @@ class SessionManager:
         type_in: Iterable[SessionType] | None = None,
         limit: int = 200,
         offset: int = 0,
+        order: str = "started_at",
     ) -> list[Session]:
+        """List session rows, newest first.
+
+        `order="ended_at"` sorts by when a session FINISHED rather than when
+        it began, which is the only correct order for a "recently closed"
+        list: a session opened three weeks ago and closed five minutes ago
+        outranks one opened yesterday and closed yesterday, and start-order
+        buries it. Falls back to `started_at` per row, because an ORPHANED
+        row can reach a terminal state without anyone recording an end.
+        """
+        sort_key = (
+            func.coalesce(Session.ended_at, Session.started_at)
+            if order == "ended_at"
+            else Session.started_at
+        )
         async with self._sm() as db:
             stmt = (
                 select(Session)
-                .order_by(Session.started_at.desc(), Session.id.desc())
+                .order_by(sort_key.desc(), Session.id.desc())
                 .offset(max(0, offset))
                 .limit(limit)
             )
@@ -1046,6 +1553,23 @@ class SessionManager:
         # Mark this termination as user-initiated so _finalize (called from
         # the reader loop when it sees EOF) doesn't flag it as a crash.
         self._user_stopped.add(sid)
+        acp = self._acp_live.get(sid)
+        if acp is not None:
+            if graceful:
+                try:
+                    await acp.cancel()
+                except Exception:
+                    log.exception("ACP cancel before stop failed sid=%s", sid)
+            await acp.close()
+            watcher = self._acp_watchers.get(sid)
+            if watcher is not None:
+                await watcher
+            return acp.session.client.returncode
+        opening = self._acp_opening.get(sid)
+        if opening is not None and opening is not asyncio.current_task():
+            opening.cancel()
+            await asyncio.gather(opening, return_exceptions=True)
+            return None
         async with self._lock:
             live = self._live.get(sid)
         if live is None:
@@ -1105,8 +1629,11 @@ class SessionManager:
         live.channels[ws] = channel
         try:
             snap = live.ring.snapshot()
-            if snap:
-                await ws.send_bytes(snap)
+            # Send an empty frame too: the browser treats the first binary
+            # frame as history and suppresses OSC 52 clipboard side effects
+            # while xterm parses it. Without this frame, a fresh session's
+            # first live output could be mistaken for replay.
+            await ws.send_bytes(snap)
             channel.sender_task = asyncio.create_task(
                 self._ws_sender_loop(ws, channel)
             )
@@ -1128,8 +1655,7 @@ class SessionManager:
                     # write via to_thread.
                     async with live.write_lock:
                         try:
-                            fd = live.pty.fileno()
-                            written = os.write(fd, data)
+                            written = live.pty.write_nonblocking(data)
                         except (BlockingIOError, InterruptedError):
                             written = await asyncio.to_thread(live.pty.write, data)
                         except OSError:
@@ -1156,11 +1682,13 @@ class SessionManager:
                         ctl = _json.loads(text)
                     except Exception:
                         continue
-                    if ctl.get("type") == "resize":
+                    if ctl.get("type") in {"resize", "redraw"}:
                         cols = int(ctl.get("cols") or 80)
                         rows = int(ctl.get("rows") or 24)
                         try:
-                            await asyncio.to_thread(live.pty.setwinsize, rows, cols)
+                            async with live.resize_lock:
+                                resize = live.pty.redraw if ctl["type"] == "redraw" else live.pty.setwinsize
+                                await asyncio.to_thread(resize, rows, cols)
                         except Exception:
                             pass
                     elif ctl.get("type") == "ping":
@@ -1363,6 +1891,10 @@ class SessionManager:
             async with self._sm() as db:
                 row = await db.get(Session, sid)
                 if row is None or row.status != SessionStatus.RUNNING:
+                    return
+                # Codex acknowledges cancellation in its rollout. Input bytes
+                # can be paste content, short-written, or ignored by the TUI.
+                if row.agent == "codex":
                     return
                 row.status = SessionStatus.IDLE
                 row.current_tool = None

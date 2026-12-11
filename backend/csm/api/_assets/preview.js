@@ -1,4 +1,8 @@
 (function() {
+  // A finger has no hover state. Anything revealed by `mouseenter` is, on a
+  // phone, revealed never — which is how the in-Markdown copy button spent
+  // its whole life at `opacity: 0` there.
+  var canHover = !window.matchMedia || window.matchMedia('(hover: hover)').matches;
   var toast = document.getElementById('toast');
   var toastMsg = toast.querySelector('span');
   var toastTimer = null;
@@ -43,13 +47,28 @@
         }, 1400);
       });
     });
-    // Wrap toggle
+    // Wrap toggle, remembered across files. Someone who wants wrapping wants
+    // it for every file they open; re-tapping it each time is the kind of
+    // small tax that makes a viewer feel unfinished. It is NOT the default
+    // on a phone: wrapping puts the continuation of a long line at column 0,
+    // which destroys exactly the indentation that makes the code readable —
+    // narrow screens get a smaller font and a narrower gutter instead (see
+    // preview.css). localStorage can throw in a locked-down frame; the
+    // toggle still works there, it just forgets.
     var wrapBtn = container.querySelector('[data-toggle-wrap]');
     var scroll = container.querySelector('.code-scroll');
     if (wrapBtn && scroll) {
+      var WRAP_KEY = 'csm.preview.wrap';
+      var stored = null;
+      try { stored = localStorage.getItem(WRAP_KEY); } catch (e) {}
+      if (stored === '1') {
+        scroll.classList.add('wrap');
+        wrapBtn.classList.add('copied');
+      }
       wrapBtn.addEventListener('click', function() {
         var wrapped = scroll.classList.toggle('wrap');
         wrapBtn.classList.toggle('copied', wrapped);
+        try { localStorage.setItem(WRAP_KEY, wrapped ? '1' : '0'); } catch (e) {}
       });
     }
   });
@@ -62,10 +81,14 @@
     btn.className = 'icon-btn';
     btn.type = 'button';
     btn.textContent = 'Copy';
-    btn.style.cssText = 'position:absolute;top:6px;right:6px;opacity:0;transition:opacity 120ms;';
+    btn.style.cssText =
+      'position:absolute;top:6px;right:6px;transition:opacity 120ms;opacity:' +
+      (canHover ? '0' : '1') + ';';
     pre.appendChild(btn);
-    pre.addEventListener('mouseenter', function() { btn.style.opacity = '1'; });
-    pre.addEventListener('mouseleave', function() { btn.style.opacity = '0'; });
+    if (canHover) {
+      pre.addEventListener('mouseenter', function() { btn.style.opacity = '1'; });
+      pre.addEventListener('mouseleave', function() { btn.style.opacity = '0'; });
+    }
     btn.addEventListener('click', function(e) {
       e.stopPropagation();
       var code = pre.querySelector('code') || pre;
@@ -84,6 +107,83 @@
       copy(url).then(function() { showToast('Line link copied (#L' + line + ')'); });
     });
   });
+  // Below 900px the TOC sidebar is display:none — 260px of it does not fit.
+  // Hiding it and stopping there left long Markdown with no navigation at
+  // all, which on a phone is most of what Markdown IS. So move the very same
+  // list into a bottom sheet behind a floating button. Moving rather than
+  // cloning matters: the scroll-spy observer holds references to these exact
+  // <a> nodes, so highlighting keeps working with no second code path. The
+  // media-query listener moves it back if the viewport ever grows past the
+  // breakpoint (tablet rotation), instead of leaving an empty sidebar.
+  function mountTocSheet(tocEl) {
+    var mq = window.matchMedia && window.matchMedia('(max-width: 900px)');
+    if (!mq) return;
+    var fab = document.createElement('button');
+    fab.type = 'button';
+    fab.className = 'toc-fab';
+    fab.setAttribute('aria-label', 'Table of contents');
+    fab.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+      'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/>' +
+      '<line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/>' +
+      '<line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>';
+    var backdrop = document.createElement('div');
+    backdrop.className = 'toc-backdrop';
+    var sheet = document.createElement('div');
+    sheet.className = 'toc-sheet';
+    var head = document.createElement('div');
+    head.className = 'toc-sheet-head';
+    head.innerHTML = '<strong>Contents</strong>';
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'toc-sheet-close';
+    closeBtn.textContent = 'Close';
+    head.appendChild(closeBtn);
+    var list = document.createElement('div');
+    list.className = 'toc-sheet-list';
+    sheet.appendChild(head);
+    sheet.appendChild(list);
+    document.body.appendChild(fab);
+    document.body.appendChild(backdrop);
+    document.body.appendChild(sheet);
+
+    function close() {
+      backdrop.classList.remove('open');
+      sheet.classList.remove('open');
+    }
+    function open() {
+      backdrop.classList.add('open');
+      sheet.classList.add('open');
+      // Open on where you are, not on the top of a 60-entry list.
+      var active = list.querySelector('a.active');
+      if (active && active.scrollIntoView) active.scrollIntoView({ block: 'center' });
+    }
+    function move(from, to) {
+      while (from.firstChild) to.appendChild(from.firstChild);
+    }
+    function place(isNarrow) {
+      if (isNarrow) {
+        move(tocEl, list);
+        fab.classList.add('visible');
+      } else {
+        close();
+        move(list, tocEl);
+        fab.classList.remove('visible');
+      }
+    }
+    fab.addEventListener('click', open);
+    closeBtn.addEventListener('click', close);
+    backdrop.addEventListener('click', close);
+    list.addEventListener('click', function(e) {
+      var a = e.target && e.target.closest ? e.target.closest('a') : null;
+      if (a) close();
+    });
+    place(mq.matches);
+    var onChange = function(e) { place(e.matches); };
+    if (mq.addEventListener) mq.addEventListener('change', onChange);
+    else if (mq.addListener) mq.addListener(onChange);
+  }
+
   // Build TOC from md-body headings + scroll spy
   var mdBody = document.querySelector('.md-body');
   var mdLayout = document.querySelector('.md-layout');
@@ -116,6 +216,11 @@
       });
       // Scroll spy via IntersectionObserver
       if ('IntersectionObserver' in window) {
+        // The top inset is the sticky header's height — embedded there is no
+        // header, and spying 80px down from a viewport that starts at 0
+        // marks the NEXT section active while you are still reading this one.
+        var hdr = document.querySelector('.header');
+        var topInset = hdr && getComputedStyle(hdr).display !== 'none' ? 80 : 12;
         var observer = new IntersectionObserver(function(entries) {
           entries.forEach(function(entry) {
             if (entry.isIntersecting) {
@@ -125,9 +230,10 @@
               });
             }
           });
-        }, { rootMargin: '-80px 0px -60% 0px' });
+        }, { rootMargin: '-' + topInset + 'px 0px -60% 0px' });
         heads.forEach(function(h) { observer.observe(h); });
       }
+      mountTocSheet(tocEl);
     } else {
       if (mdLayout) mdLayout.classList.add('md-no-toc');
     }
@@ -155,5 +261,29 @@
         e.preventDefault();
       }
     }
+  });
+})();
+
+// ---------------------------------------------------------------------------
+// Immersive mode, driven by the host that frames this page.
+//
+// On a phone the two bars above a document — the host's header and whatever
+// toolbar this branch draws — are about 10% of the screen and say nothing
+// while you are reading. The host hides its own; this hides ours.
+//
+// A message rather than a query parameter, because a parameter changes the
+// URL and reloads the frame: for a PDF that discards every page already
+// fetched over the tunnel and the place you had scrolled to.
+//
+// Same-origin check on the sender, not on `e.source`: the host IS our parent,
+// but a page may also be framed by the desktop shell (the HTML branch frames
+// its own render), so identifying by origin is both sufficient and the only
+// thing that holds in either arrangement.
+(function () {
+  window.addEventListener('message', function (e) {
+    if (e.origin !== window.location.origin) return;
+    var data = e.data;
+    if (!data || data.csm !== 'set-chrome') return;
+    document.documentElement.classList.toggle('no-chrome', data.visible === false);
   });
 })();

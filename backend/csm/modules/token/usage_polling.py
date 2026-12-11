@@ -16,10 +16,13 @@ Notes on the interaction protocol (learned empirically):
 - `sendline('/usage')` submits `\\n` which is intercepted by the slash-command
   auto-complete overlay. Send the command, wait, then send `\\r` (CR) to
   commit.
-- Ink repaints the pane by cursor motion (lots of `\\r`), so mid-flight the
-  string "Resets" can briefly appear overdrawn as "Reses". Wait for the
-  "Esc to cancel" footer as a stable-render marker, then drain a small grace
-  period, then parse.
+- Ink repaints the pane by cursor motion, skipping columns that are already
+  correct — and stripping those escapes deletes the columns, so words reach
+  the parser with letters missing ("Resets" as "Reses" or "Rests"). Waiting
+  for the "Esc to cancel" footer and draining a grace period reduces this
+  but does not remove it: the damage is in what ink chose not to rewrite,
+  not in when we stopped reading. Parse by shape, not by spelling — see
+  `RESET_LINE_RE`.
 
 Each probe uses its own tempdir (auto-cleaned in finally) so nothing lingers.
 """
@@ -54,7 +57,47 @@ PCT_USED_RE = re.compile(r'\d{1,3}\s*%\s*used')
 # stale cached numbers (warm sessions); only treat as failure when no % renders.
 FETCH_ERR_RE = re.compile(r'(Failed to load usage data|Could not refresh usage data)')
 
+# The "resets ..." line under a quota bar, matched by SHAPE rather than
+# spelling.
+#
+# ink redraws differentially: it repositions with `ESC[<n>C` over the columns
+# that are already correct instead of rewriting them. `_strip_ansi` deletes
+# that escape, which deletes those columns — so a label reaches the parser
+# with interior letters missing, and WHICH letters depends on what the
+# previous frame had painted. "Resets" has been captured as Rese, Reses,
+# Reset, and since claude 2.1.233 as "Rests" on the session line on every
+# single probe (~200 consecutive runs from 2026-09-14 08:51 onward), which is
+# what made the 5-hour reset time read as "—" in the UI while the percentage
+# next to it stayed correct.
+#
+# So: a short word starting with R, alone at the head of its own line, then
+# the value. Anchored per-line and searched only AFTER the bar, so prose
+# further down the pane ("Refreshing…", "Reduce your usage by…") cannot be
+# mistaken for it.
+RESET_LINE_RE = re.compile(
+    r'^[^\S\r\n]*R[a-z]{1,7}[^\S\r\n]+([A-Za-z0-9][^\r\n]*)$', re.M)
+
 TRAFFIC_FLAG = 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'
+
+# TRAFFIC_FLAG is an umbrella over these, so blanking it to get the `/usage`
+# fetch back also switches all of them back ON. Re-assert them individually:
+# the probe wants exactly one thing from behind that gate, and the autoupdater
+# is not it.
+#
+# The autoupdater is the expensive one, and it cannot ever succeed here. The
+# probe lives 8-45s and ends in `terminate(force=True)`, while the release is
+# a ~310 MiB native binary — so every probe opened a download from
+# downloads.claude.ai, got ~30% of the way through, and was killed. Measured
+# 2026-09-07: 27 probes, 2.29 GiB, 72% of the day's egress, zero installs
+# (`~/.local/share/claude/versions/` held 0-byte 2.1.261 and 2.1.263 stubs and
+# `.last-update-result.json` read `install_failed`). At 30-minute cadence that
+# is ~4 GiB/day of download that is thrown away by design.
+NONESSENTIAL_SIBLING_FLAGS = (
+    'DISABLE_AUTOUPDATER',
+    'DISABLE_BUG_COMMAND',
+    'DISABLE_ERROR_REPORTING',
+    'DISABLE_TELEMETRY',
+)
 
 
 def _strip_ansi(s: str) -> str:
@@ -75,19 +118,29 @@ def _with_traffic_override(claude_cmd: str, probe_cwd: str) -> tuple[str, dict[s
     Empty string is required: the CLI treats any non-empty value (incl. ``"0"``)
     as truthy. The user's global settings.json is never touched.
 
+    Opening that gate is deliberately narrow: ``NONESSENTIAL_SIBLING_FLAGS`` are
+    re-asserted so only the plan-limits fetch comes back, not the autoupdater /
+    telemetry / error reporting the umbrella flag was also covering. They are
+    set in BOTH the spawn env and the settings file because the updater decides
+    early in startup and the env is the copy we fully control.
+
     ``--settings`` is only appended when the command actually launches ``claude``
     (tests may substitute ``bash -i`` via a poller override).
     """
     import json
 
     env = {k: v for k, v in os.environ.items() if k != TRAFFIC_FLAG}
+    env.update(dict.fromkeys(NONESSENTIAL_SIBLING_FLAGS, '1'))
     binary = claude_cmd.split(' ', 1)[0]
     if 'claude' not in os.path.basename(binary):
         return claude_cmd, env
     override_path = os.path.join(probe_cwd, '_probe_settings.json')
     try:
         with open(override_path, 'w') as f:
-            json.dump({'env': {TRAFFIC_FLAG: ''}}, f)
+            json.dump({'env': {
+                TRAFFIC_FLAG: '',
+                **dict.fromkeys(NONESSENTIAL_SIBLING_FLAGS, '1'),
+            }}, f)
     except OSError as e:
         log.warning('usage_polling: could not write settings override (%s); '
                     'probe may hit the non-essential-traffic gate', e)
@@ -337,29 +390,41 @@ def _probe_sync(claude_cmd: str, timeout_sec: int, probe_cwd: str) -> UsageProbe
                     pass
 
 
+def _normalize_lines(text: str) -> str:
+    r"""Make `\r`-repainted output line-addressable.
+
+    ink moves the cursor with bare `\r` rather than emitting `\n`, so a
+    captured pane can be one single "line" as far as `re` is concerned —
+    Python's `re.M` treats ONLY `\n` as a line boundary, `\r` is just
+    whitespace to it. Any anchored pattern therefore matches nothing at all
+    on a real pane while matching fine on a hand-written fixture, which is
+    exactly how a `\n` test fixture can go green against a parser that
+    cannot read the live output.
+    """
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
 def _parse_pane(text: str) -> tuple[int | None, str | None, int | None, str | None]:
     """Split by 'Current week' anchor, then extract % + Resets per block."""
+    text = _normalize_lines(text)
     m_split = re.search(r'Current session([\s\S]*?)Current week([\s\S]*)', text)
     if not m_split:
         return None, None, None, None
     session_block = m_split.group(1)
     week_block = m_split.group(2)
 
-    def find_pct(block: str) -> int | None:
-        m = re.search(r'(\d{1,3})\s*%\s*used', block)
-        return int(m.group(1)) if m else None
+    def find(block: str) -> tuple[int | None, str | None]:
+        m_pct = re.search(r'(\d{1,3})\s*%\s*used', block)
+        if not m_pct:
+            # No bar rendered means any "resets" text below it belongs to
+            # something else (the week block runs to the end of the pane).
+            return None, None
+        m_reset = RESET_LINE_RE.search(block, m_pct.end())
+        return int(m_pct.group(1)), (m_reset.group(1).strip() if m_reset else None)
 
-    def find_reset(block: str) -> str | None:
-        # Tolerate mid-render overdraw (Rese/Reses/Reset all seen).
-        m = re.search(r'Rese[a-z]{0,3}\s*([A-Za-z0-9][^\r\n]+)', block)
-        return m.group(1).strip() if m else None
-
-    return (
-        find_pct(session_block),
-        find_reset(session_block),
-        find_pct(week_block),
-        find_reset(week_block),
-    )
+    s_pct, s_reset = find(session_block)
+    w_pct, w_reset = find(week_block)
+    return s_pct, s_reset, w_pct, w_reset
 
 
 class UsagePoller:

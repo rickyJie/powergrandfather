@@ -55,12 +55,26 @@ async def test_lists_every_catalogue_entry_including_uninstalled(client):
     assert any(not i["installed"] for i in items), "expected some uninstalled rows"
 
 
-async def test_external_entries_advertise_no_capabilities(client):
-    """The list must not imply a terminal-only CLI can do more than spawn."""
+async def test_external_entries_advertise_only_recommended_profile_features(client):
+    """ACP capabilities belong to a selected profile, not the PTY adapter."""
     items = (await client.get("/api/session-clis")).json()["items"]
     for item in items:
         if item["kind"] == "external":
-            assert item["capabilities"] == []
+            recommended = next((profile for profile in item["runtime_profiles"]
+                                if profile["recommended"]), None)
+            assert item["capabilities"] == sorted(
+                recommended["features"] if recommended else []
+            )
+    for name in ("opencode", "cursor-agent"):
+        item = next(item for item in items if item["id"] == name)
+        assert set(item["capabilities"]) == {"raw_terminal", "resume"}
+        recommended = next(profile for profile in item["runtime_profiles"]
+                           if profile["recommended"])
+        assert recommended["id"] == "terminal-v1"
+        acp = next(profile for profile in item["runtime_profiles"]
+                   if profile["id"] == "acp-v1")
+        assert {"structured_messages", "history", "resume"} <= set(acp["features"])
+        assert acp["recommended"] is False
 
 
 async def test_everything_is_enabled_until_the_user_says_otherwise(client):

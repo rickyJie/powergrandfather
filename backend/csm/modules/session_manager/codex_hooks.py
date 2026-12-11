@@ -1,11 +1,17 @@
-"""Codex hook configuration — verified reference, deliberately NOT wired.
+"""Historical Codex hook reference (0.145.0).
+
+Since 2026-10-15, managed Codex PTYs inject SessionStart/UserPromptSubmit
+identity observers via ``csm.backends.codex.identity``. Their trust hashes
+are scoped to the session-flags layer; no global trust bypass is used.
+State and completion still come from the rollout. The older conclusions
+below describe the pre-identity-observer implementation, not current wiring.
 
 Everything below was established by live probing codex-cli 0.145.0 in an
 isolated `CODEX_HOME` on 2026-08-25. The previous version of this module was
 a stub built on guesses, and every one of those guesses turned out to be
 wrong; the corrections are called out inline so nobody re-derives them.
 
-## Why nothing here is called
+## Why the original general-purpose hooks were not wired
 
 CSM does not inject codex hooks today. That is a decision, not an omission:
 wiring them requires passing `--dangerously-bypass-hook-trust` on every codex

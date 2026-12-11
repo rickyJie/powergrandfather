@@ -27,8 +27,31 @@ if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
   conda activate csm
 fi
 
+# Ensure DB usable: pre-flight header check with auto-restore (see
+# csm.core.db_guard). Catches the recurring "file is not a database"
+# corruption before alembic produces its cryptic PRAGMA traceback, and
+# restores the newest auto backup when one exists. Degrades to a no-op when
+# csm itself is not importable in this environment (sandboxes / stubs) —
+# alembic remains the gate there.
+if ! PREFLIGHT_OUT=$(python -c "
+try:
+    from csm.core.db_guard import preflight
+except Exception:
+    print('[start] db_guard unavailable here — skipping preflight')
+    raise SystemExit(0)
+raise SystemExit(preflight())
+" 2>&1); then
+  echo "$PREFLIGHT_OUT" >&2
+  echo "[start] db_guard preflight failed — see messages above" >&2
+  exit 1
+fi
+[ -n "$PREFLIGHT_OUT" ] && echo "$PREFLIGHT_OUT"
+
 # Ensure DB migrated.
-alembic upgrade head >/dev/null 2>&1 || true
+if ! alembic upgrade head; then
+  echo "[start] database migration failed — refusing to start with an incompatible schema" >&2
+  exit 1
+fi
 
 # Ensure frontend built.
 if [ ! -d "$PROJECT_ROOT/frontend/dist" ]; then
@@ -76,11 +99,26 @@ fi
 # just lost whichever requests picked a poisoned pooled connection.
 # /api/hooks/* — the one path that never reuses a connection and never
 # traverses the tunnel — failed 0 times out of 6721.
-# 75s must exceed every client-side interval (worktime poll 5s, WS ping 25s,
-# worktime heartbeat 30s) so the server never closes first; it is also nginx's
-# keepalive_timeout default. Cost is idle connections held ~70s longer.
+# 75s exceeded every client-side interval (worktime poll 5s, WS ping 25s,
+# worktime heartbeat 30s) so the server never closed first while the tab was
+# active, and it cut the measured failure rate from ~7% to ~2.5%.
+#
+# Raised to 620s on 2026-09-10, because exceeding the client's POLL interval is
+# the wrong bound — what matters is the browser's IDLE SOCKET lifetime, which
+# is ~300s in Chrome. Between 75s and 300s the browser still held sockets it
+# believed were open and the server had already closed, and through the tunnel
+# that close does not reach it. Measured over 10159 successful connection
+# reuses: 5 at 70-75s idle, and then a cliff — ZERO above 75s, exactly the
+# configured value. 26% of the remaining timeouts followed 1-30 minutes of
+# browser silence, i.e. land squarely in that window. 620s puts the server
+# beyond any socket the browser will still offer, so the browser is always the
+# one that closes. It also drains the CLOSE_WAIT pile the forwarder keeps: 46
+# such sockets against 24 established, one per connection the server closed
+# and the browser had not.
+# Cost is idle connections held longer — for a single-user local console that
+# is a handful of sockets.
 nohup uvicorn csm.main:app --host "$HOST" --port "$PORT" --log-level info \
-  --timeout-keep-alive 75 \
+  --timeout-keep-alive 620 \
   "${SSL_ARGS[@]}" \
   > "$LOGFILE" 2>&1 &
 UVICORN_PID=$!

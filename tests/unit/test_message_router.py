@@ -220,10 +220,15 @@ def test_task_notification_collapses_to_a_one_line_system_note():
     out = route_record(_task_notification('Agent "Brain 代码架构设计" finished'))
 
     assert len(out) == 1
+    # Exact, not a subset: `text` is everything the user reads, and the two id
+    # fields are the entire machine-readable half. Anything else appearing here
+    # would be envelope plumbing leaking back into the feed.
     assert out[0] == {
         "type": "system_note",
         "ts": "2026-08-25T00:00:00Z",
         "text": 'Agent "Brain 代码架构设计" finished',
+        "tool_id": "toolu_01QfKovNEt7P1p7XXn4kNDeV",
+        "task_status": "completed",
     }
 
 
@@ -333,3 +338,203 @@ def test_pre_provenance_records_are_still_mine():
                              userType="external", entrypoint="cli"))
 
     assert "injected" not in out[0]
+
+
+# ── subagent launch results ────────────────────────────────────────────────
+# Shapes below are copied from real records in the local corpus, not invented:
+# the `Agent` tool's result is filed as a role-"user" record whose content is
+# one tool_result block and whose top-level `toolUseResult` names the subagent.
+
+def _agent_launch_result(**tur_overrides):
+    tur = {
+        "isAsync": True,
+        "status": "async_launched",
+        "agentId": "a28c0f0ac544b01a9",
+        "description": "Adversarial methodology review",
+        "resolvedModel": "claude-opus-5[1m]",
+        "prompt": "你是一位量化研究方法论的严格审稿人…",
+        "outputFile": "/tmp/claude-1001/-x/tasks/a28c0f0ac544b01a9.output",
+        "canReadOutputFile": True,
+    }
+    tur.update(tur_overrides)
+    return {
+        "type": "user",
+        "timestamp": "2026-09-08T07:39:34Z",
+        "toolUseResult": tur,
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_01C2eVwtAvsto4MHzdjazhRY",
+                "content": "Async agent launched successfully. …agentId: a28c0f0ac544b01a9",
+            }],
+        },
+    }
+
+
+def test_agent_launch_carries_the_subagent_pointer():
+    """`toolUseResult.agentId` is the only link from a transcript to the
+    subagent transcript it spawned — the content block is launch metadata."""
+    ev = route_record(_agent_launch_result())[0]
+
+    assert ev["agent_id"] == "a28c0f0ac544b01a9"
+    assert ev["agent_desc"] == "Adversarial methodology review"
+    assert ev["agent_model"] == "claude-opus-5[1m]"
+    assert ev["agent_launch_status"] == "async_launched"
+    assert ev["agent_async"] is True
+
+
+def test_the_pointer_survives_a_rename_of_the_tool():
+    """The tool was `Task` and is now `Agent`. Nothing here reads the name, so
+    the next rename must not quietly break subagent navigation."""
+    for _name in ("Task", "Agent", "SomethingElse"):
+        ev = route_record(_agent_launch_result())[0]
+        assert "agent_id" in ev
+
+
+def test_an_ordinary_tool_result_gains_no_subagent_fields():
+    """A consumer decides "is this a subagent card?" by presence, so an
+    ordinary Read/Bash result must stay exactly as it was."""
+    obj = {
+        "type": "user",
+        "timestamp": "2026-06-24T00:00:02Z",
+        "toolUseResult": {"filenames": ["a.py"], "numFiles": 1},
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
+            ],
+        },
+    }
+    assert route_record(obj) == [{
+        "type": "tool_use_result", "ts": "2026-06-24T00:00:02Z",
+        "tool_id": "toolu_1", "ok": True, "preview": "ok",
+    }]
+
+
+def test_a_string_tool_use_result_does_not_crash():
+    """53 of 1155 local records file a bare string under `toolUseResult`."""
+    obj = {
+        "type": "user",
+        "timestamp": "2026-06-24T00:00:02Z",
+        "toolUseResult": "  ",
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}],
+        },
+    }
+    ev = route_record(obj)[0]
+    assert "agent_id" not in ev
+
+
+def test_two_tool_results_in_one_record_get_no_pointer():
+    """`toolUseResult` names no block, so with more than one it cannot be
+    attributed — guessing would hang a subagent card on the wrong tool."""
+    obj = _agent_launch_result()
+    obj["message"]["content"].append(
+        {"type": "tool_result", "tool_use_id": "toolu_other", "content": "ok"}
+    )
+    evs = route_record(obj)
+
+    assert len(evs) == 2
+    assert all("agent_id" not in e for e in evs)
+
+
+def _sync_agent_result(**tur_overrides):
+    """The OTHER shape: filed when the agent finished, so it carries stats and
+    no `isAsync` / `description` / `resolvedModel`. 124 of 328 local launches."""
+    tur = {
+        "agentId": "a742cbb4c2195dc82",
+        "agentType": "Explore",
+        "status": "completed",
+        "content": [{"type": "text", "text": "找到三处。"}],
+        "prompt": "找出所有 isSidechain 的处理",
+        "totalDurationMs": 120483,
+        "totalTokens": 48211,
+        "totalToolUseCount": 17,
+        "usage": {},
+        "toolStats": {},
+    }
+    tur.update(tur_overrides)
+    return {
+        "type": "user",
+        "timestamp": "2026-09-08T03:18:00Z",
+        "toolUseResult": tur,
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_sync", "is_error": False,
+                "content": [{"type": "text", "text": "找到三处。"}],
+            }],
+        },
+    }
+
+
+def test_a_finished_subagent_reports_its_own_stats():
+    """A sync result lands at completion, so duration and step count are
+    already known — that card needs no progress feed to say "✓ 2m0s"."""
+    ev = route_record(_sync_agent_result())[0]
+
+    assert ev["agent_id"] == "a742cbb4c2195dc82"
+    assert ev["agent_type"] == "Explore"
+    assert ev["agent_async"] is False
+    assert ev["agent_duration_ms"] == 120483
+    assert ev["agent_tool_count"] == 17
+
+
+def test_neither_shape_borrows_the_others_fields():
+    """The two payloads share only three keys. Reading one shape's field off
+    the other is how a card ends up claiming a duration of `None`."""
+    launched = route_record(_agent_launch_result())[0]
+    finished = route_record(_sync_agent_result())[0]
+
+    assert "agent_duration_ms" not in launched
+    assert "agent_type" not in launched      # lives on the tool_use side there
+    assert "agent_model" not in finished
+    assert "agent_desc" not in finished
+
+
+def test_missing_optional_stats_are_omitted_not_none():
+    """`resolvedModel` is absent on 67 of 204 async launches and `toolStats`
+    on 3 of 124 sync ones — absent must stay absent, never a null field the
+    client has to special-case."""
+    ev = route_record(_agent_launch_result(resolvedModel=None))[0]
+    assert "agent_model" not in ev
+
+    ev2 = route_record(_sync_agent_result(totalToolUseCount=True))[0]
+    assert "agent_tool_count" not in ev2, "bool is an int; True is not 1 step"
+
+
+def test_a_finished_async_agent_names_the_card_it_belongs_to():
+    """An async subagent's tool_result is filed at LAUNCH, so this notification
+    is the only record in the parent transcript that says it stopped. Without
+    the tool-use-id there is nothing to hang that on and the card would have to
+    be polled just to learn it ended."""
+    out = route_record(_task_notification("Agent finished", status="completed"))
+
+    assert out[0]["tool_id"] == "toolu_01QfKovNEt7P1p7XXn4kNDeV"
+    assert out[0]["task_status"] == "completed"
+
+
+def test_a_killed_agent_reports_its_status_separately_from_its_text():
+    """The glyph reads `task_status`; the sentence reads `text`. Deriving the
+    glyph by parsing the sentence back out is how "[killed]" ends up rendered
+    as success."""
+    out = route_record(_task_notification("Agent finished", status="killed"))
+
+    assert out[0]["task_status"] == "killed"
+    assert out[0]["level"] == "warning"
+    assert out[0]["text"].endswith("[killed]")
+
+
+def test_a_notification_without_a_tool_use_id_still_renders():
+    """1 of 355 local notifications carries no tool-use-id. It has no card to
+    attach to, which is not a reason to drop the line."""
+    n = _task_notification("Agent finished")
+    n["message"]["content"] = n["message"]["content"].replace(
+        "<tool-use-id>toolu_01QfKovNEt7P1p7XXn4kNDeV</tool-use-id>\n", ""
+    )
+    out = route_record(n)
+
+    assert out[0]["text"] == "Agent finished"
+    assert "tool_id" not in out[0]

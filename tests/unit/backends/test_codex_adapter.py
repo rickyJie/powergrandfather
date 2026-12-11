@@ -122,44 +122,105 @@ def test_post_spawn_bind_finds_rollout_created_before_background_task(
     assert result.artifact_path == str(rollout)
 
 
-def test_post_spawn_bind_finds_existing_rollout_that_grows(
-    monkeypatch, tmp_path,
-):
-    """Regression: Codex may continue a legacy thread in an old rollout.
-
-    The old binder remembered only path names and therefore ignored the
-    reused file forever. Size/mtime baselines must treat post-spawn growth as
-    the active artifact.
-    """
-    monkeypatch.setenv("CSM_CODEX_HOME", str(tmp_path))
-    sessions = tmp_path / "sessions"
-    sessions.mkdir()
-    rollout = sessions / "rollout-existing.jsonl"
-    rollout.write_text(json.dumps({
+def _seed_rollout(sessions, name: str, sid: str, cwd: str = "/tmp/proj"):
+    """A rollout whose first record is the session_meta the binder reads."""
+    path = sessions / name
+    path.write_text(json.dumps({
         "type": "session_meta",
-        "payload": {
-            "session_id": "codex-existing",
-            "cwd": "/tmp/proj",
-        },
+        "payload": {"session_id": sid, "cwd": cwd},
     }) + "\n")
+    return path
 
-    a = CodexAdapter()
-    a._BIND_TIMEOUT_SEC = 0.3
-    a._BIND_POLL_SEC = 0.01
-    a.prepare_post_spawn_bind("row-existing")
 
-    # Simulate the freshly spawned Codex process reopening and appending to
-    # the pre-existing rollout.
-    with rollout.open("a") as f:
+def _append(path):
+    """Simulate a codex process writing another line into its rollout."""
+    with path.open("a") as f:
         f.write(json.dumps({
             "type": "event_msg",
             "payload": {"type": "task_started"},
         }) + "\n")
 
+
+def test_post_spawn_bind_reopens_the_rollout_it_is_resuming(
+    monkeypatch, tmp_path,
+):
+    """Codex continues a resumed thread in its ORIGINAL rollout file.
+
+    The binder therefore has to accept a path that existed before the fork —
+    but only this one, the thread the caller said it was reopening.
+    """
+    monkeypatch.setenv("CSM_CODEX_HOME", str(tmp_path))
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    rollout = _seed_rollout(sessions, "rollout-existing.jsonl", "codex-existing")
+
+    a = CodexAdapter()
+    a._BIND_TIMEOUT_SEC = 0.3
+    a._BIND_POLL_SEC = 0.01
+    a.prepare_post_spawn_bind("row-existing", "codex-existing")
+
+    _append(rollout)
+
     result = a.post_spawn_bind("row-existing", "/tmp/proj")
     assert result is not None
     assert result.external_session_id == "codex-existing"
     assert result.artifact_path == str(rollout)
+
+
+def test_post_spawn_bind_ignores_a_neighbours_growing_rollout(
+    monkeypatch, tmp_path,
+):
+    """The crosstalk bug: a second codex in a cwd that already has one.
+
+    Codex does not flush a new session's rollout for up to ~2 minutes, so in
+    that window the only file that has CHANGED under the sessions tree is the
+    neighbour's — which the binder used to hand to the new row, giving a
+    brand-new chat somebody else's conversation. Three rows in the local DB
+    were bound that way. Waiting is the right answer: the new rollout does
+    arrive, and until it does the session is merely empty.
+    """
+    monkeypatch.setenv("CSM_CODEX_HOME", str(tmp_path))
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    neighbour = _seed_rollout(sessions, "rollout-neighbour.jsonl", "codex-neighbour")
+
+    a = CodexAdapter()
+    a._BIND_TIMEOUT_SEC = 0.3
+    a._BIND_POLL_SEC = 0.01
+    # A brand-new session: no thread is being resumed, so nothing pre-existing
+    # can be ours.
+    a.prepare_post_spawn_bind("row-new")
+
+    _append(neighbour)
+
+    assert a.post_spawn_bind("row-new", "/tmp/proj") is None
+
+
+def test_post_spawn_bind_takes_the_new_rollout_over_a_busy_neighbour(
+    monkeypatch, tmp_path,
+):
+    """Same cwd, two files: the one that did not exist before the fork wins.
+
+    Ordering by mtime alone is not enough — a chatty neighbour is touched more
+    recently than a rollout codex has just created and not yet written to.
+    """
+    monkeypatch.setenv("CSM_CODEX_HOME", str(tmp_path))
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    neighbour = _seed_rollout(sessions, "rollout-neighbour.jsonl", "codex-neighbour")
+
+    a = CodexAdapter()
+    a._BIND_TIMEOUT_SEC = 0.5
+    a._BIND_POLL_SEC = 0.01
+    a.prepare_post_spawn_bind("row-new")
+
+    mine = _seed_rollout(sessions, "rollout-mine.jsonl", "codex-mine")
+    _append(neighbour)  # touched last, so it sorts first
+
+    result = a.post_spawn_bind("row-new", "/tmp/proj")
+    assert result is not None
+    assert result.external_session_id == "codex-mine"
+    assert result.artifact_path == str(mine)
 
 
 def test_post_spawn_bind_ignores_wrong_cwd(monkeypatch, tmp_path):

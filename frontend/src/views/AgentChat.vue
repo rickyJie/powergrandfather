@@ -26,7 +26,7 @@ interface ToolItem {
   tool: string
   input: any
   ts: string
-  result: { ok: boolean; preview: string } | null
+  result: { ok: boolean | null; preview: string } | null
 }
 type Item = TextItem | ToolItem
 
@@ -139,7 +139,7 @@ function appendTool(toolId: string, tool: string, inputArg: any, ts: string) {
   noteNewItem()
 }
 
-function setToolResult(toolId: string, ok: boolean, preview: string) {
+function setToolResult(toolId: string, ok: boolean | null, preview: string) {
   // Find by matching id; if no match (shouldn't happen, but defensively),
   // attach a system note instead so we never silently drop output.
   for (let i = items.value.length - 1; i >= 0; i--) {
@@ -257,7 +257,7 @@ function handleWsMessage(msg: any) {
       appendTool(msg.tool_id || '', msg.tool || '', msg.input, msg.ts || '')
       break
     case 'tool_use_result':
-      setToolResult(msg.tool_id || '', !!msg.ok, msg.preview || '')
+      setToolResult(msg.tool_id || '', typeof msg.ok === 'boolean' ? msg.ok : null, msg.preview || '')
       break
     case 'system_note':
       appendText('system', msg.text || '', msg.ts || '')

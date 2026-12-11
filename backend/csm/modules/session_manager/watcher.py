@@ -103,6 +103,19 @@ def push_payload(row: Session) -> dict[str, Any]:
     # `backend` is the deprecated alias for `agent`; echoed for the same
     # one-release compat window `_serialize` honours.
     out["backend"] = out.get("agent")
+    binding = getattr(row, "runtime_binding", None)
+    if binding is not None:
+        out["runtime"] = {
+            "binding_id": binding.id,
+            "conversation_id": binding.conversation_id,
+            "runtime_epoch": binding.runtime_epoch,
+            "profile_id": binding.profile_id,
+            "profile_schema_version": binding.profile_schema_version,
+            "control": binding.control_kind,
+            "events": binding.event_kind,
+            "protocol_version": binding.protocol_version,
+            "features": list(binding.feature_snapshot or []),
+        }
     return out
 
 

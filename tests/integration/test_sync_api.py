@@ -60,7 +60,11 @@ async def test_list_config_empty(client):
     r = await ac.get("/api/sync/config")
     assert r.status_code == 200
     body = r.json()
-    assert {c["module"] for c in body["config"]} == {"memory", "mcp", "skills"}
+    # `memory_store` (the cross-agent memory store) is a separate module
+    # from `memory` (the always-resident instruction file) — see SyncModule.
+    assert {c["module"] for c in body["config"]} == {
+        "memory", "mcp", "skills", "memory_store",
+    }
     assert all(c["entry"] is None for c in body["config"])
 
 

@@ -4,14 +4,17 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from csm.models.base import Base
 from csm.utils.time import now_utc_naive
+
+if TYPE_CHECKING:
+    from csm.models.conversation import RuntimeBinding
 
 
 class SessionType(StrEnum):
@@ -95,6 +98,13 @@ class Session(Base):
     # dropped the wrapper would move billing to a different account without
     # saying so.
     launcher: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Opt-in to Claude Code's background mode. Off by default: a backgrounded
+    # conversation moves to Claude's own daemon, out of reach of CSM's hooks
+    # and transcript binding (see modules/session_manager/bg_jobs.py). Stored
+    # so a resume keeps the choice.
+    allow_background: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="0"
+    )
     # Post-hoc bind: adapters with `POST_SPAWN_BIND` capability (codex)
     # discover a per-session artifact file after spawn and record its
     # absolute path here. Adapters that pre-bake the id (claude) leave
@@ -138,3 +148,8 @@ class Session(Base):
     # Soft archive keeps terminal history and agent artifacts recoverable.
     # Permanent deletion remains a separate, explicit purge operation.
     archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    # vNext identity spine. Joined loading keeps the v1 Session serializer
+    # synchronous while exposing the immutable runtime snapshot additively.
+    runtime_binding: Mapped[RuntimeBinding | None] = relationship(
+        back_populates="session", uselist=False, lazy="joined"
+    )

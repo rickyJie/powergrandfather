@@ -17,6 +17,21 @@ SPINNER = (
     b"\x1b]0;\xe2\xa0\x8b repo\x07"
 )
 
+TUI_INPUT_ON = (
+    b"\x1b[?1049h"  # alternate screen
+    b"\x1b[?1000h"  # basic mouse reporting
+    b"\x1b[?1002h"  # button-event mouse reporting
+    b"\x1b[?1003h"  # any-event mouse reporting
+    b"\x1b[?1006h"  # SGR mouse encoding
+)
+TUI_INPUT_OFF = (
+    b"\x1b[?1049l"
+    b"\x1b[?1000l"
+    b"\x1b[?1002l"
+    b"\x1b[?1003l"
+    b"\x1b[?1006l"
+)
+
 
 def _text_frame(n: int) -> bytes:
     return b"\x1b[?2026h\x1b[28;2H\x1b[K" + f"line {n}".encode() + b"\x1b[?2026l"
@@ -61,6 +76,60 @@ def test_empty_write_is_a_no_op():
     r = RingBuffer(capacity=100)
     r.write(b"")
     assert r.snapshot() == b""
+
+
+def test_untruncated_tui_snapshot_stays_byte_identical():
+    """Compatibility: replay-state repair is eviction-only.
+
+    A short Codex/tmux/vim session already carries its own mode prologue.  Do
+    not prepend a duplicate or otherwise rewrite the established wire format.
+    """
+    r = RingBuffer(capacity=1024)
+    payload = TUI_INPUT_ON + b"screen contents"
+    r.write(payload)
+    assert r.snapshot() == payload
+
+
+def test_truncated_tui_snapshot_restores_alt_screen_and_mouse_modes():
+    """The first mode prologue is older than the retained byte tail.
+
+    A cold xterm replay must still enter the alternate screen and route wheel
+    events to the TUI.  Split 1049 across writes because PTY reads may split
+    any escape sequence at any byte.
+    """
+    r = RingBuffer(capacity=256)
+    r.write(b"\x1b[?10")
+    r.write(b"49h" + TUI_INPUT_ON[len(b"\x1b[?1049h"):])
+    r.write(b"x" * 512)
+
+    snap = r.snapshot()
+    assert len(snap) <= 256
+    assert snap.startswith(TUI_INPUT_ON)
+    assert snap.endswith(b"x")
+
+
+def test_truncated_tui_snapshot_preserves_latest_disabled_modes():
+    """Do not resurrect mouse capture after the application turns it off."""
+    r = RingBuffer(capacity=256)
+    r.write(TUI_INPUT_ON)
+    r.write(b"x" * 512)
+    r.write(TUI_INPUT_OFF)
+    r.write(b"y" * 512)
+
+    snap = r.snapshot()
+    assert len(snap) <= 256
+    assert snap.startswith(TUI_INPUT_OFF)
+    assert snap.endswith(b"y")
+
+
+def test_clear_forgets_tracked_tui_modes():
+    """A reused buffer starts from a clean terminal-state baseline."""
+    r = RingBuffer(capacity=256)
+    r.write(TUI_INPUT_ON)
+    r.write(b"x" * 512)
+    r.clear()
+    r.write(b"z" * 512)
+    assert r.snapshot() == b"z" * 256
 
 
 # ---------------------------------------------------------------------------

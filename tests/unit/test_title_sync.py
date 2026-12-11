@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,15 @@ async def setup():
     os.unlink(db_path)
 
 
-async def _plant(sm, *, sid="csm-1", ext="ext-1", title=None, title_manual=False):
+async def _plant(
+    sm,
+    *,
+    sid="csm-1",
+    ext="ext-1",
+    title=None,
+    title_manual=False,
+    agent="claude",
+):
     async with sm() as db:
         s = Session(
             id=sid,
@@ -53,6 +62,7 @@ async def _plant(sm, *, sid="csm-1", ext="ext-1", title=None, title_manual=False
             title=title,
             external_session_id=ext,
             title_manual=title_manual,
+            agent=agent,
         )
         db.add(s)
         await db.commit()
@@ -372,6 +382,9 @@ class _TitleAdapter:
         self.calls.append(external_id)
         return self._title
 
+    def snapshot(self) -> dict:
+        return {}
+
 
 class _NoTitleAdapter:
     """Implements the method but does not declare the capability."""
@@ -408,6 +421,51 @@ async def test_adapter_held_title_written_via_adapter(setup):
     assert adapter.calls == ["thread-1"]
     row = await _get(sm, "s-ext-1")
     assert row.title == "codex 那边起的标题"
+
+
+async def test_first_user_message_fills_title_before_external_store_is_ready(setup):
+    """A new Codex thread can emit its first user message before
+    ``threads.title`` is visible in the separate state DB.  The session card
+    must still get a useful title immediately instead of waiting for a later
+    tool/turn event to retry the external lookup.
+    """
+    from csm.core.events import Event, EventType
+
+    es, sm = setup
+    adapter = _TitleAdapter(None)
+    adapter.capabilities |= {Capability.ROLLOUT_PROJECTION}
+    es._registry = AdapterRegistry([adapter])
+    await _plant(
+        sm,
+        sid="s-ext-first-message",
+        ext="thread-first-message",
+        title=None,
+        agent=adapter.name,
+    )
+
+    turn_started = Event(
+        type=EventType.SESSION_TURN_STARTED,
+        ts=datetime.now(UTC),
+        session_id="thread-first-message",
+        project_path="/tmp",
+        payload={"agent": adapter.name, "turn_id": "turn-1"},
+    )
+    user_message = Event(
+        type=EventType.MESSAGE_USER_SENT,
+        ts=datetime.now(UTC),
+        session_id="thread-first-message",
+        project_path="/tmp",
+        payload={"agent": adapter.name, "text": "给我调研下codex cli最新用法"},
+    )
+    await es._project_adapter_events(
+        [turn_started, user_message],
+        adapter.name,
+    )
+
+    row = await _get(sm, "s-ext-first-message")
+    assert adapter.calls == ["thread-first-message"]
+    assert row.title == "给我调研下codex cli最新用法"
+    assert user_message.payload["session_state"]["title"] == row.title
 
 
 async def test_adapter_held_title_respects_manual_lock(setup):

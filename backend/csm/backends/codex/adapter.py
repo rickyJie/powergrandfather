@@ -22,6 +22,7 @@ SYNC_SKILLS because codex-cli 0.145.0 ships `~/.codex/skills/<name>/SKILL.md`
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -29,6 +30,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -50,6 +52,7 @@ from csm.backends.base import (
 from csm.core import paths as _paths
 from csm.core.codex_events import derive_codex_events
 from csm.core.events import Event
+from csm.modules.memory import codex_store as _codex_store
 from csm.modules.session_manager.spawners import (
     NO_TRUST_WORKSPACE_FLAG,
     build_codex_argv,
@@ -60,7 +63,6 @@ from csm.modules.sync.cli_runner import probe_sync_capabilities as _probe_helper
 from csm.modules.sync.marker_block import replace_or_append_marker_block
 
 log = logging.getLogger(__name__)
-
 
 class CodexAdapter:
     """CLIAdapter for OpenAI's `codex` CLI (aka codex-cli)."""
@@ -74,6 +76,7 @@ class CodexAdapter:
             Capability.POST_SPAWN_BIND,
             Capability.INTERACTIVE_STREAM,
             Capability.RESUME_SESSION,
+            Capability.ROLLOUT_PROJECTION,
             # ~/.codex/sessions/**/rollout-*.jsonl, tailed by scan_events().
             Capability.TRANSCRIPT,
             # codex auto-populates `threads.title` from the first user prompt;
@@ -85,6 +88,11 @@ class CodexAdapter:
             # installed codex-cli: mcp on `codex mcp --help`, skills on the
             # ~/.codex/skills directory convention). See probe_sync_capabilities.
             Capability.SYNC_MEMORY,
+            # MEMORY_STORE: `<codex_home>/memories/` is plain markdown
+            # the CLI greps on demand — nothing to probe, and the
+            # `memories` feature flag gates codex's OWN pipeline, not
+            # whether it reads a registry we wrote.
+            Capability.MEMORY_STORE,
         }
     )
 
@@ -93,10 +101,50 @@ class CodexAdapter:
         # spawned from CSM bypass codex's own approval prompt so the
         # session manager is the single source of truth for permission
         # decisions (see global CLAUDE.md rule). `-C` / `-s` are injected
-        # by build_codex_argv from `cwd` at spawn time; we surface only
-        # the dangerous flag here so users see the argv they'll actually
-        # run in the UI's Command field.
-        return 'codex --dangerously-bypass-approvals-and-sandbox -c model_reasoning_effort="xhigh"'  # noqa: E501
+        # by build_codex_argv from `cwd` at spawn time. Leave model and
+        # reasoning effort to Codex's config unless the user overrides them.
+        return "codex --dangerously-bypass-approvals-and-sandbox"
+
+    def _configured_defaults(self) -> dict[str, Any]:
+        try:
+            config = tomllib.loads((self.home_dir() / "config.toml").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        profiles = config.get("profiles", {})
+        profile = profiles.get(config.get("profile")) if isinstance(profiles, dict) else None
+        if isinstance(profile, dict):
+            config.update(profile)
+        return config
+
+    def _model_choices(self) -> tuple[SelectChoice, ...]:
+        """Offer the models advertised by the installed Codex CLI cache."""
+        config = self._configured_defaults()
+        configured = config.get("model")
+        details = [value for value in (configured, config.get("model_reasoning_effort"))
+                   if isinstance(value, str) and value]
+        label = f"default (config.toml: {' / '.join(details)})" if details else "default (config.toml)"
+        choices = [SelectChoice(value="", label=label)]
+        try:
+            cache = json.loads((self.home_dir() / "models_cache.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cache = {}
+        models = cache.get("models", []) if isinstance(cache, dict) else []
+        if not isinstance(models, list):
+            models = []
+
+        seen: set[str] = set()
+        for model in models:
+            if not isinstance(model, dict) or model.get("visibility") != "list":
+                continue
+            slug = model.get("slug")
+            if not isinstance(slug, str) or not slug or slug in seen:
+                continue
+            seen.add(slug)
+            label = model.get("display_name")
+            choices.append(SelectChoice(value=slug, label=label if isinstance(label, str) and label else slug))
+        if isinstance(configured, str) and configured and configured not in seen:
+            choices.append(SelectChoice(value=configured, label=configured))
+        return tuple(choices)
 
     def flags_schema(self) -> list[FlagDescriptor]:
         return [
@@ -113,23 +161,10 @@ class CodexAdapter:
                 name="model",
                 label="Model",
                 argv_flag="--model",
-                # Codex's `-m/--model` accepts any string; codex-cli routes
-                # through the configured model_provider. Empty = default
-                # (whatever the config.toml or `codex login` picked).
-                # List here is the current OpenAI / Codex family of names
-                # that show up in rollouts as of 2026-07 — user can still
-                # type an arbitrary model in the advanced Command field.
-                choices=(
-                    SelectChoice(value="", label="default (config.toml)"),
-                    SelectChoice(value="gpt-5-codex", label="gpt-5-codex"),
-                    SelectChoice(value="gpt-5", label="gpt-5"),
-                    SelectChoice(value="gpt-4.1", label="gpt-4.1"),
-                    SelectChoice(value="gpt-4o", label="gpt-4o"),
-                    SelectChoice(value="gpt-4o-mini", label="gpt-4o-mini"),
-                    SelectChoice(value="o3", label="o3"),
-                    SelectChoice(value="o3-mini", label="o3-mini"),
-                ),
-                hint="`-m <name>` — overrides the model in config.toml.",
+                # Empty uses the Codex config; visible choices follow the
+                # installed CLI's local cache instead of a stale fixed list.
+                choices=self._model_choices(),
+                hint="`-m <name>` overrides config.toml; choices come from the local Codex model cache.",
             ),
             CheckboxFlag(
                 kind="checkbox",
@@ -329,6 +364,11 @@ class CodexAdapter:
         # a fresh snapshot keeps direct callers/backward-compatible adapters
         # safe, but SessionManager always prepares the baseline.
         baseline = self._bind_baselines.pop(session_row_id, None)
+        # Provenance matters, not just content: a baseline taken BEFORE the fork
+        # can distinguish "this file did not exist" from "this file grew", and
+        # only the first of those can be the process we just started. A
+        # fallback snapshot is taken after it, so it can prove neither.
+        pre_spawn = baseline is not None
         if baseline is None:
             baseline = _capture_bind_baseline(root)
 
@@ -349,24 +389,50 @@ class CodexAdapter:
 
             # 2. Filesystem fallback — kicks in for old codex versions or
             # when the state DB row is delayed even longer than the jsonl.
+            #
+            # A rollout that merely GREW is usually another codex still
+            # writing, and accepting one is how a new session inherited a live
+            # neighbour's transcript: start a second codex in a cwd that
+            # already has one, and for the ~2 minutes before the new rollout is
+            # flushed the only file "changed since baseline" in that tree is
+            # the OLD session's. Three rows in the local corpus were bound that
+            # way, two of them to a thread a day older than themselves.
+            #
+            # The one legitimate reopen is a RESUME, and there we already know
+            # which thread we asked for — `expect_external_id`, passed at
+            # prepare time. So a pre-existing file is accepted only when it
+            # holds exactly that thread. Anything else has to wait for a path
+            # that did not exist before the fork, which every new codex session
+            # eventually writes: a transcript-less minute, rather than the
+            # wrong transcript. Without a pre-spawn baseline (direct callers
+            # that skip `prepare_post_spawn_bind`) new and grown are
+            # indistinguishable, so the older, looser rule stands.
+            expect = baseline.expect_external_id
             try:
-                candidates: list[tuple[int, Path]] = []
+                candidates: list[tuple[int, Path, bool]] = []
                 for path in root.rglob("rollout-*.jsonl"):
                     try:
                         st = path.stat()
                     except OSError:
                         continue
-                    current = (st.st_size, st.st_mtime_ns)
-                    if baseline.files.get(str(path)) != current:
-                        candidates.append((st.st_mtime_ns, path))
+                    known = baseline.files.get(str(path))
+                    is_new = known is None
+                    if not is_new:
+                        if pre_spawn and expect is None:
+                            continue
+                        if known == (st.st_size, st.st_mtime_ns):
+                            continue
+                    candidates.append((st.st_mtime_ns, path, is_new))
             except OSError:
                 candidates = []
             # If several Codex processes share a cwd, the rollout touched most
             # recently is the best fallback. The common case has one candidate.
             candidates.sort(key=lambda item: item[0], reverse=True)
-            for _mtime_ns, path in candidates:
+            for _mtime_ns, path, is_new in candidates:
                 sid_from_file = _read_first_session_meta(path, expected_cwd=cwd)
                 if sid_from_file:
+                    if pre_spawn and not is_new and sid_from_file != expect:
+                        continue
                     return PostSpawnBindResult(
                         external_session_id=sid_from_file,
                         artifact_path=str(path),
@@ -384,9 +450,19 @@ class CodexAdapter:
         )
         return None
 
-    def prepare_post_spawn_bind(self, session_row_id: str) -> None:
-        """Capture rollout file state AND state-DB thread ids before spawn."""
-        self._bind_baselines[session_row_id] = _capture_bind_baseline(self.artifact_root())
+    def prepare_post_spawn_bind(
+        self, session_row_id: str, expect_external_id: str | None = None
+    ) -> None:
+        """Capture rollout file state AND state-DB thread ids before spawn.
+
+        `expect_external_id` is the thread this spawn is RESUMING, when the
+        caller knows one. It is the only thing that makes reopening an
+        existing rollout distinguishable from binding to a neighbour's — see
+        `post_spawn_bind`.
+        """
+        baseline = _capture_bind_baseline(self.artifact_root())
+        baseline.expect_external_id = expect_external_id or None
+        self._bind_baselines[session_row_id] = baseline
 
     def cancel_post_spawn_bind(self, session_row_id: str) -> None:
         """Discard a prepared baseline when process creation fails."""
@@ -426,12 +502,19 @@ class CodexAdapter:
         initial_prompt: str | None = None,
         extra_args: list[str] | None = None,
         resume_from: str | None = None,
+        managed_session_id: str | None = None,
     ) -> AdapterArgvResult:
         """Delegate to `build_codex_argv` (still in spawners.py during M1).
 
         Non-codex argv[0] (`["bash", "-i"]`) is strict pass-through — the
         existing spawner already enforces this contract.
         """
+        if managed_session_id and base_argv and base_argv[0] == "codex":
+            from csm.backends.codex.identity import identity_args
+
+            identity_dir = self.home_dir() / "csm-identities" / managed_session_id
+            identity_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            base_argv = [*base_argv, *identity_args(identity_dir)]
         result = build_codex_argv(
             base_argv=base_argv,
             cwd=cwd,
@@ -496,10 +579,9 @@ class CodexAdapter:
         return set()
 
     def install_hooks(self, project_root: Path, callback_url: str) -> None:
-        """Codex hooks are not wired yet — P5 is blocked on live event
-        payload capture (see codex_hooks.py header). This is a no-op that
-        satisfies the Protocol; capability HOOKS is NOT in
-        `self.capabilities`, so SessionManager should never call this.
+        """No Claude-compatible HTTP hooks. Identity observers are injected
+        per managed invocation by build_argv, with narrowly scoped trust.
+        Capability HOOKS remains absent: this endpoint protocol is Claude's.
         """
         pass
 
@@ -531,6 +613,36 @@ class CodexAdapter:
         if not paths:
             return None
         return "\n\n".join(self.read_memory(p) for p in paths)
+
+    # ---- long-term memory store (v3) ---------------------------------
+
+    def memory_store_root(self, project_cwd: str | None) -> Path | None:
+        """`<codex_home>/memories` — global, for every project.
+
+        Codex's store has no per-project location: projects are section
+        headings inside one registry. The same path is therefore returned
+        for any `project_cwd`, including None.
+        """
+        return _codex_store.store_root(self.home_dir())
+
+    def write_memory_store(
+        self, entries: list[Any], *, project_cwd: str | None,
+    ) -> dict[str, Any]:
+        """Write the whole corpus into codex's registry.
+
+        `project_cwd` is accepted for protocol symmetry and ignored: the
+        caller hands over every entry and the per-project split is done by
+        `render_codex_registry` as headings. Filtering here would make the
+        registry show only one project at a time.
+        """
+        return _codex_store.write_store(
+            self.home_dir(), entries, syntax=self.marker_syntax(),
+        )
+
+    def read_memory_store(self, project_cwd: str | None) -> list[dict[str, Any]]:
+        """Always [] — see `codex_store.read_store` for why that is a
+        decision rather than a gap."""
+        return _codex_store.read_store(self.home_dir())
 
     def write_memory_marker_block(
         self,
@@ -689,7 +801,7 @@ class CodexAdapter:
           therefore gate the capability on `skills_dir()` being available
           rather than on a CLI probe.
         """
-        caps: set[Capability] = {Capability.SYNC_MEMORY}
+        caps: set[Capability] = {Capability.SYNC_MEMORY, Capability.MEMORY_STORE}
         probed = await _probe_helper("codex")
         if "mcp" in probed:
             caps.add(Capability.SYNC_MCP)
@@ -757,15 +869,21 @@ class _BindBaseline:
     """Captured pre-spawn state used to detect which artifact the freshly
     spawned codex process wrote (or grew).
 
-    - `files`: rollout jsonl path -> (size, mtime_ns). A missing entry OR
-      a differing (size, mtime_ns) marks the file as post-spawn activity.
+    - `files`: rollout jsonl path -> (size, mtime_ns). A MISSING entry is the
+      only signal that identifies the process we just started; a differing
+      (size, mtime_ns) means some codex wrote there, which is as likely to be
+      a neighbour still running as it is to be ours. See `post_spawn_bind`.
     - `thread_ids`: set of thread ids present in the codex state DB. Any
       row not in this set is treated as new. Empty set on codex builds
       without a state DB — the SQLite fast-path just never fires.
+    - `expect_external_id`: the thread a RESUME is reopening, when the caller
+      knows one. Without it, a pre-existing rollout that grows cannot be told
+      apart from a neighbour's.
     """
 
     files: dict[str, tuple[int, int]] = field(default_factory=dict)
     thread_ids: frozenset[str] = frozenset()
+    expect_external_id: str | None = None
 
 
 def _capture_bind_baseline(sessions_root: Path) -> _BindBaseline:

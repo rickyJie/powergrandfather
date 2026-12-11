@@ -3,6 +3,7 @@ import { ref } from "vue";
 import type {
   ServerPendingChoice,
   SessionNode,
+  SubagentState,
   TranscriptEvent,
   WSEvent,
 } from "@/api/ws-events";
@@ -11,6 +12,7 @@ import {
   isHistoryPage,
   isSessionStatus,
   isPendingChoice,
+  isSubagentProgress,
   isError,
   isTranscript,
 } from "@/api/ws-events";
@@ -90,7 +92,12 @@ export const useChatStore = defineStore("chat", () => {
   // transcript event: an unanswered tool_use only reaches the JSONL when
   // claude flushes it, and a stalled flush left this screen with a session it
   // knew was blocked and nothing to offer.
-  const serverChoice = ref<Record<string, ServerPendingChoice | null>>({});
+  const serverChoice = ref<Partial<Record<string, ServerPendingChoice | null>>>({});
+  // What each of this session's subagents is doing, keyed cid -> agentId.
+  // Kept out of `transcripts` because it is not a transcript event and does not
+  // belong in the message order: a subagent's activity is a property of a card
+  // already on screen, not a new thing said.
+  const subagents = ref<Record<string, Record<string, SubagentState>>>({});
   // Pending optimistic echoes awaiting their JSONL round-trip, per cid.
   const pendingUser = ref<
     Record<string, { id: string; text: string; ts: number }[]>
@@ -174,6 +181,43 @@ export const useChatStore = defineStore("chat", () => {
 
   function ingest(cid: string, ev: WSEvent) {
     ensure(cid);
+    if (ev.type === "history_patch") {
+      const offset = historyMeta.value[cid]?.offset ?? 0;
+      const keep = Math.max(0, ev.offset - offset);
+      let events = [...transcripts.value[cid].slice(0, keep), ...ev.events];
+      // The splice cuts everything past the patch point — including an
+      // optimistic bubble sitting at the tail. Native-history agents (opencode)
+      // echo the just-sent user message from their OWN store into a LATER
+      // patch (~1.5s after the PTY submit), so an interim patch for anything
+      // else would blink the bubble out of existence mid-flight. Re-append
+      // still-unmatched bubbles — the same text-match rule as the full-replay
+      // branch above, so the two can never disagree about what "arrived".
+      prunePending(cid);
+      const pend = pendingUser.value[cid] ?? [];
+      const stillPending = pend.filter(
+        (p) =>
+          !events.some((e) => e.type === "user_message" && sameText(e.text, p.text))
+      );
+      for (const p of stillPending) {
+        if (
+          !events.some(
+            (e) => (e as OptimisticUser)._optimistic === p.id
+          )
+        ) {
+          events.push({
+            type: "user_message",
+            ts: new Date().toISOString(),
+            text: p.text,
+            _optimistic: p.id,
+          } as OptimisticUser);
+        }
+      }
+      pendingUser.value[cid] = stillPending;
+      transcripts.value[cid] = events;
+      historyMeta.value[cid] = { offset: Math.min(offset, ev.offset), total: ev.total };
+      sessionNodes.value[cid] = [...ev.nodes];
+      return;
+    }
     if (isSessionStatus(ev)) {
       status.value[cid] = ev.status;
       if ("pending_choice" in ev) serverChoice.value[cid] = ev.pending_choice ?? null;
@@ -182,6 +226,14 @@ export const useChatStore = defineStore("chat", () => {
     if (isPendingChoice(ev)) {
       serverChoice.value[cid] = ev.pending_choice ?? null;
       if (ev.status) status.value[cid] = ev.status;
+      return;
+    }
+    if (isSubagentProgress(ev)) {
+      // Whole-map replace, not a merge: the server sends every agent it can
+      // see, so an agent missing from the frame is one whose file is gone —
+      // merging would keep a card spinning against a transcript that no longer
+      // exists.
+      subagents.value[cid] = ev.agents;
       return;
     }
     if (isHistory(ev)) {
@@ -215,9 +267,10 @@ export const useChatStore = defineStore("chat", () => {
       // rather than merging — anything we appended locally is already in the
       // server's copy by now.
       if (ev.nodes) sessionNodes.value[cid] = [...ev.nodes];
-      // Always assign, including when absent: a reconnect after the question
-      // was answered must clear a stale panel, not leave the old one up.
-      serverChoice.value[cid] = ev.pending_choice ?? null;
+      // A reconnect replaces the picker snapshot too. Explicit null means
+      // the server knows there is no picker; omission allows legacy inference.
+      if ("pending_choice" in ev) serverChoice.value[cid] = ev.pending_choice ?? null;
+      else delete serverChoice.value[cid];
       return;
     }
     if (isHistoryPage(ev)) {
@@ -326,11 +379,15 @@ export const useChatStore = defineStore("chat", () => {
     delete serverChoice.value[cid];
     delete pendingUser.value[cid];
     delete historyMeta.value[cid];
+    // Goes with the transcript: it describes cards that are no longer loaded,
+    // and the server re-sends the whole map on the next tick after reconnect.
+    delete subagents.value[cid];
   }
 
   function clear(cid: string) {
     delete transcripts.value[cid];
     delete serverChoice.value[cid];
+    delete subagents.value[cid];
     delete status.value[cid];
     delete lastError.value[cid];
     delete unread.value[cid];
@@ -345,6 +402,7 @@ export const useChatStore = defineStore("chat", () => {
 
   return {
     serverChoice,
+    subagents,
     transcripts,
     status,
     lastError,

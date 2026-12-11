@@ -76,6 +76,15 @@ export interface HistoryPageEvent {
   offset: number;
 }
 
+/** Replaces the changed suffix of native history, including streaming text. */
+export interface HistoryPatchEvent {
+  type: "history_patch";
+  events: TranscriptEvent[];
+  offset: number;
+  total: number;
+  nodes: SessionNode[];
+}
+
 export interface ErrorEvent {
   type: "error";
   detail: string;
@@ -115,8 +124,39 @@ export interface ToolUseResultEvent {
   type: "tool_use_result";
   ts: string;
   tool_id: string;
-  ok: boolean;
+  /**
+   * Meaningless for a subagent, and deliberately not used as one: all 124
+   * synchronous agent results in the local corpus carry is_error=false,
+   * including one whose entire content is "There's an issue with the selected
+   * model … you may not have access to it".
+   */
+  ok: boolean | null;
+  pending_resolved?: boolean;
   preview: string;
+  /**
+   * Present only when this result launched a SUBAGENT, whose transcript lives
+   * in a separate file the parent never mentions again. Presence is the test —
+   * the tool's own name has already changed once (`Task` -> `Agent`).
+   */
+  agent_id?: string;
+  /**
+   * Async results are filed the instant the agent is LAUNCHED, so they carry
+   * an intention and no stats; sync ones are filed at completion and carry
+   * duration and step count. The two payloads share three keys out of nine, so
+   * every field below is optional on purpose.
+   */
+  agent_async?: boolean;
+  agent_launch_status?: string;
+  /** async only - the caller's one-line description of the job. */
+  agent_desc?: string;
+  /** async only. */
+  agent_model?: string;
+  /** sync only. For an async launch the type is on the tool_use side. */
+  agent_type?: string;
+  /** sync only - no polling needed to render a finished duration. */
+  agent_duration_ms?: number;
+  /** sync only. */
+  agent_tool_count?: number;
 }
 
 export interface SystemNoteEvent {
@@ -130,6 +170,54 @@ export interface SystemNoteEvent {
    * them all in the warning colour is what makes the rare real one invisible.
    */
   level?: "warning";
+  /**
+   * The tool_use this note answers. For an ASYNC subagent this is the only
+   * record in the parent transcript that says it stopped - its tool_result was
+   * filed at launch - so the card reads its finished state from here.
+   * A background Bash reports through the same envelope, so an id here may
+   * well point at a card that is not an agent at all.
+   */
+  tool_id?: string;
+  /** completed | failed | stopped | killed. Carried apart from `text` because
+   *  the glyph reads this; parsing it back out of the sentence is how
+   *  "[killed]" ends up rendered as success. */
+  task_status?: string;
+}
+
+/**
+ * What each of this session's subagents is doing right now.
+ *
+ * Nothing else can tell you. A subagent writes into its own file, and its
+ * tool_result reaches the parent transcript the instant it is LAUNCHED - so
+ * without this frame a 40-minute agent is a card that reported success and
+ * then went quiet for 40 minutes.
+ *
+ * Only sent when something moved.
+ */
+export interface SubagentProgressEvent {
+  type: "subagent_progress";
+  agents: Record<string, SubagentState>;
+}
+
+export interface SubagentState {
+  agent_id: string;
+  /**
+   * `ended` is read from the shape of the transcript's tail, not from a
+   * timeout - inter-record gaps reach 69 minutes, so no threshold both spares
+   * a live agent and notices a dead one. It errs late: 0.23% false "ended"
+   * against 9.8% false "running", the latter cleaned up by the completion note
+   * and by the session ending.
+   */
+  status: "running" | "ended";
+  records: number;
+  tools: number;
+  started: string;
+  updated: string;
+  /** The tool_use nothing has answered yet - literally what it is doing. */
+  tool?: string;
+  tool_arg?: string;
+  /** Its closing words, once ended. */
+  last_text?: string;
 }
 
 /** Fallback text emitted in edge cases by message_router. */
@@ -151,6 +239,8 @@ export type WSEvent =
   | PendingChoiceEvent
   | HistoryEvent
   | HistoryPageEvent
+  | HistoryPatchEvent
+  | SubagentProgressEvent
   | ErrorEvent
   | TranscriptEvent;
 
@@ -174,5 +264,8 @@ export const isHistory = (e: WSEvent): e is HistoryEvent =>
 
 export const isHistoryPage = (e: WSEvent): e is HistoryPageEvent =>
   e.type === "history_page";
+
+export const isSubagentProgress = (e: WSEvent): e is SubagentProgressEvent =>
+  e.type === "subagent_progress";
 
 export const isError = (e: WSEvent): e is ErrorEvent => e.type === "error";

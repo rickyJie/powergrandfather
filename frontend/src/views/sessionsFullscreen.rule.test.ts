@@ -23,6 +23,11 @@ import { describe, expect, it } from 'vitest'
 const SRC = Object.values(
   import.meta.glob('./Sessions.vue', { query: '?raw', import: 'default', eager: true }),
 )[0] as string
+const TOOLBAR_SRC = Object.values(
+  import.meta.glob('../components/TerminalToolbar.vue', {
+    query: '?raw', import: 'default', eager: true,
+  }),
+)[0] as string
 
 /** Body of the first element carrying every one of `classes`. */
 function block(classes: string[], label: string): string {
@@ -107,5 +112,36 @@ describe('sidebar-only controls stay usable in fullscreen', () => {
       watcher,
       'the activeSid watcher no longer exits fullscreen when sid becomes null',
     ).toContain('setFullscreen(false)')
+  })
+})
+
+describe('fullscreen status and notification surfaces', () => {
+  it('reads per-session unread from the notification store', () => {
+    const start = SRC.indexOf('const chipItems = computed')
+    const body = SRC.slice(start, SRC.indexOf('\n)', start) + 2)
+    expect(body).toContain('notifStore.unreadForSession(s.id)')
+    expect(body).not.toContain('s.unread_count')
+  })
+
+  it('maps every live-only status to a meaningful dot', () => {
+    const start = TOOLBAR_SRC.indexOf('function dotClass(')
+    const body = TOOLBAR_SRC.slice(start, TOOLBAR_SRC.indexOf('\n}', start) + 2)
+    expect(body).toContain("status === 'starting'")
+    expect(body).toContain("status === 'orphaned'")
+    expect(TOOLBAR_SRC).toContain('.fs-chip .fs-dot.orphaned')
+  })
+
+  it('mounts active status details while fullscreen is enabled', () => {
+    expect(TOOLBAR_SRC).toContain(
+      '<slot v-if="isTerminalMaxed" name="fullscreen-details" />',
+    )
+    expect(SRC).toContain('<template #fullscreen-details>')
+    const slot = SRC.slice(
+      SRC.indexOf('<template #fullscreen-details>'),
+      SRC.indexOf('</template>', SRC.indexOf('<template #fullscreen-details>')),
+    )
+    expect(slot).toContain('head-state-chip')
+    expect(slot).toContain('head-connection-chip')
+    expect(slot).toContain('title-details-popover')
   })
 })

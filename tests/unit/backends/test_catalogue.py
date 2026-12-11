@@ -44,6 +44,53 @@ clis:
     assert spec.argv == ("{bin}",)
 
 
+def test_parses_versioned_runtime_profiles(tmp_path):
+    path = _write(tmp_path, """
+clis:
+  - id: next-agent
+    bin: [next-agent]
+    profiles:
+      - id: acp-v1
+        label: Structured
+        control: acp
+        events: acp
+        command: ["{bin}", acp]
+        recommended: true
+        features: [structured_messages, interactions.permission]
+      - id: terminal-v1
+        label: Terminal
+        control: pty
+        events: none
+        command: ["{bin}"]
+        features: [raw_terminal]
+""")
+    profiles = load_catalogue(path)[0].profiles
+    assert [profile.id for profile in profiles] == ["acp-v1", "terminal-v1"]
+    assert profiles[0].recommended is True
+    assert profiles[0].control.value == "acp"
+    assert {feature.value for feature in profiles[0].features} == {
+        "structured_messages",
+        "interactions.permission",
+    }
+
+
+def test_bad_profile_does_not_remove_compatible_cli(tmp_path):
+    path = _write(tmp_path, """
+clis:
+  - id: durable-agent
+    bin: [durable-agent]
+    profiles:
+      - id: broken
+        control: acp
+        events: none
+        command: []
+        features: [structured_messages]
+""")
+    specs = load_catalogue(path)
+    assert [spec.id for spec in specs] == ["durable-agent"]
+    assert specs[0].profiles == ()
+
+
 def test_a_malformed_row_does_not_take_the_file_down(tmp_path):
     """One bad row must not cost you the New Session dialog.
 
@@ -101,6 +148,29 @@ def test_resolve_binary_returns_none_when_nothing_matches():
     )
     assert resolve_binary(spec) is None
     assert detect(spec).installed is False
+
+
+def test_resolve_binary_finds_self_installed_cli_outside_path(tmp_path, monkeypatch):
+    """Self-installers commonly use ``~/.<cli>/bin`` without editing PATH.
+
+    OpenCode installs exactly this way.  Detection must not depend on the
+    environment inherited by uvicorn, which is often narrower than a login
+    shell's PATH.
+    """
+    binary = tmp_path / ".opencode" / "bin" / "opencode"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(empty_path))
+    spec = CliSpec(
+        id="opencode", label="OpenCode", kind="external",
+        bins=("opencode",), argv=("{bin}",),
+    )
+
+    assert resolve_binary(spec) == str(binary)
 
 
 def test_detect_reports_config_dir_evidence(tmp_path, monkeypatch):

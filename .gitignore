@@ -33,7 +33,10 @@ csm.db-shm
 csm.db-wal
 csm.db.lock
 csm.db.backup-*
+csm.db.corrupt-*
 csm.db.pre_*
+backups/csm-auto-*.db
+backups/csm-backup-*.tar.gz
 csm.log
 csm.pid
 

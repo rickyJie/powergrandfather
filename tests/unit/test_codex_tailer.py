@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 from csm.adapters.jsonl_tail import CodexRolloutTailer
+from csm.core.codex_events import derive_codex_events
+from csm.core.events import EventType
 
 
 def _rollout_dir(tmp_path: Path) -> Path:
@@ -129,6 +131,105 @@ def test_snapshot_restore_roundtrips_bootstrap_ids(tmp_path):
     records = t2.scan_once()
     assert len(records) == 1
     assert records[0].codex_session_id == "snap-id"
+
+
+# ---------------------------------------------------------------------------
+# Subagent rollouts: usage belongs to the parent, progress does not
+# ---------------------------------------------------------------------------
+
+
+def test_subagent_rollout_only_emits_usage_records(tmp_path):
+    """A spawned Codex agent reuses its parent's session_id.
+
+    Its task_complete is an intermediate result from the parent's point of
+    view, so surfacing it would notify and mark the parent turn complete.
+    Token usage still needs to be attributed to the parent session.
+    """
+    d = _rollout_dir(tmp_path)
+    rollout = d / "rollout-subagent.jsonl"
+    _write_jsonl(rollout, [
+        {
+            "type": "session_meta",
+            "payload": {
+                "id": "child-thread-id",
+                "session_id": "parent-thread-id",
+                "cwd": "/data/project",
+                "thread_source": "subagent",
+                "agent_path": "/root/research",
+                "source": {
+                    "subagent": {
+                        "thread_spawn": {"parent_thread_id": "parent-thread-id"},
+                    },
+                },
+            },
+        },
+        {"type": "turn_context", "payload": {"model": "gpt-5-codex"}},
+        {"type": "event_msg", "payload": {"type": "task_started"}},
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "intermediate"}],
+            },
+        },
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {"last_token_usage": {"input_tokens": 10}},
+            },
+        },
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "last_agent_message": "subagent result",
+            },
+        },
+    ])
+
+    records = CodexRolloutTailer(tmp_path / "sessions").scan_once()
+
+    assert [record.obj["payload"]["type"] for record in records] == ["token_count"]
+    assert records[0].codex_session_id == "parent-thread-id"
+    assert records[0].model == "gpt-5-codex"
+    events = [event for record in records for event in derive_codex_events(record)]
+    assert [event.type for event in events] == [EventType.USAGE_RECORDED]
+
+
+def test_subagent_filter_survives_snapshot_restore(tmp_path):
+    d = _rollout_dir(tmp_path)
+    rollout = d / "rollout-subagent-restore.jsonl"
+    _write_jsonl(rollout, [
+        {
+            "type": "session_meta",
+            "payload": {
+                "session_id": "parent-thread-id",
+                "cwd": "/data/project",
+                "thread_source": "subagent",
+            },
+        },
+    ])
+    first = CodexRolloutTailer(tmp_path / "sessions")
+    assert first.scan_once() == []
+
+    restored = CodexRolloutTailer(tmp_path / "sessions")
+    old_snapshot = first.snapshot()
+    # Compatibility: snapshots written before this fix (and the durable
+    # file_state table) do not contain the classification field.
+    old_snapshot[str(rollout)].pop("is_subagent")
+    restored.restore(old_snapshot)
+    _append_jsonl(rollout, [
+        {
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": "not final"},
+        },
+        {"type": "event_msg", "payload": {"type": "token_count"}},
+    ])
+
+    records = restored.scan_once()
+    assert [record.obj["payload"]["type"] for record in records] == ["token_count"]
 
 
 # ---------------------------------------------------------------------------

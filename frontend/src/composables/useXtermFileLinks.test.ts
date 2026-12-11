@@ -182,7 +182,7 @@ function fakeLine(text: string, cols = 200) {
   }
 }
 
-interface FoundLink { text: string; start: number; end: number }
+interface FoundLink { text: string; start: number; end: number; startY: number; endY: number }
 
 function fakeTerm(lines: string[]) {
   const providers: { provideLinks(y: number, cb: (l: unknown[] | undefined) => void): void }[] = []
@@ -202,8 +202,8 @@ function fakeTerm(lines: string[]) {
     const out: FoundLink[] = []
     for (const p of providers) {
       p.provideLinks(y, (links) => {
-        for (const l of (links ?? []) as { text: string; range: { start: { x: number }, end: { x: number } } }[]) {
-          out.push({ text: l.text, start: l.range.start.x, end: l.range.end.x })
+        for (const l of (links ?? []) as { text: string; range: { start: { x: number; y: number }, end: { x: number; y: number } } }[]) {
+          out.push({ text: l.text, start: l.range.start.x, end: l.range.end.x, startY: l.range.start.y, endY: l.range.end.y })
         }
       })
     }
@@ -238,7 +238,7 @@ describe('s3:// links are gated on the server config, per hover', () => {
 
     setOssConfigured(true)
     expect(t.linksOn(1).filter((l) => l.text.startsWith('s3://'))).toEqual([
-      { text: line.trim(), start: 3, end: 2 + line.trim().length },
+      { text: line.trim(), start: 3, end: 2 + line.trim().length, startY: 1, endY: 1 },
     ])
   })
 
@@ -268,7 +268,7 @@ describe('link ranges are measured in cells, not code units', () => {
     attachXtermFileLinks(t.term as never, 'sid-1')
 
     const link = t.linksOn(1).find((l) => l.text.startsWith('s3://'))
-    expect(link).toEqual({ text: uri, start: 39, end: 63 })
+    expect(link).toEqual({ text: uri, start: 39, end: 38 + uri.length, startY: 1, endY: 1 })
     // Belt and braces: the naive mapping would have produced 22 — 17 columns
     // adrift — and the span must stay exactly as wide as the URI (all ASCII).
     expect(link!.end - link!.start + 1).toBe(uri.length)
@@ -280,18 +280,131 @@ describe('link ranges are measured in cells, not code units', () => {
 
     const link = t.linksOn(1).find((l) => l.text.endsWith('files.py'))
     // '修改了' = 3 wide glyphs (6 cells) + ' ' → the path starts at column 8.
-    expect(link).toEqual({ text: 'backend/csm/api/files.py', start: 8, end: 31 })
+    expect(link).toEqual({ text: 'backend/csm/api/files.py', start: 8, end: 31, startY: 1, endY: 1 })
   })
 
   it('is unchanged for a pure-ASCII line', () => {
     const t = fakeTerm(['see /etc/hosts.txt for details'])
     attachXtermFileLinks(t.term as never, 'sid-1')
-    expect(t.linksOn(1)).toEqual([{ text: '/etc/hosts.txt', start: 5, end: 18 }])
+    expect(t.linksOn(1)).toEqual([{ text: '/etc/hosts.txt', start: 5, end: 18, startY: 1, endY: 1 }])
   })
 
   it('returns nothing for a row past the end of the buffer', () => {
     const t = fakeTerm(['only one line'])
     attachXtermFileLinks(t.term as never, 'sid-1')
     expect(t.linksOn(9)).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Soft-wrapped URLs. A long OSS report link is cut by the TUI at the right
+// edge and continues, indented, on the next row — no single row holds the
+// whole URL, so the per-row regex alone leaves it dead text. These pin the
+// stitch: continuation rows are joined into ONE link whose range spans rows.
+// fakeLine pads text to `cols`; passing cols = text.length makes the row run
+// exactly to its right edge, which is what a soft-wrap cut looks like.
+// ---------------------------------------------------------------------------
+describe('URLs soft-wrapped across rows are stitched into one link', () => {
+  const URL1 = 'https://oss.example.com/example-bucket/sample_project/image_resolution_gener'
+  const URL2 = 'alization_20261111/deliveries/report_v3/index.html'
+  const FULL = URL1 + URL2
+
+  function termWithWidths(lines: string[]) {
+    const providers: { provideLinks(y: number, cb: (l: unknown[] | undefined) => void): void }[] = []
+    const term = {
+      registerLinkProvider: (p: never) => {
+        providers.push(p)
+        return { dispose() {} }
+      },
+      buffer: {
+        active: {
+          getLine: (i: number) => (lines[i] === undefined ? null : fakeLine(lines[i], lines[i].length)),
+        },
+      },
+    }
+    const linksOn = (y: number): FoundLink[] => {
+      const out: FoundLink[] = []
+      for (const p of providers) {
+        p.provideLinks(y, (links) => {
+          for (const l of (links ?? []) as { text: string; range: { start: { x: number; y: number }, end: { x: number; y: number } } }[]) {
+            out.push({ text: l.text, start: l.range.start.x, end: l.range.end.x, startY: l.range.start.y, endY: l.range.end.y })
+          }
+        })
+      }
+      return out
+    }
+    return { term, linksOn }
+  }
+
+  it('extends an edge-cut URL with its continuation row', () => {
+    const t = termWithWidths([`  ${URL1}`, `  ${URL2}`])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    const link = t.linksOn(1).find((l) => l.text.startsWith('https://'))
+    expect(link).toEqual({
+      text: FULL,
+      start: 3,
+      end: 2 + URL2.length,
+      startY: 1,
+      endY: 2,
+    })
+  })
+
+  it('rebuilds the full URL when hovering the continuation row', () => {
+    // The tail row alone looks like a bare relative path; the stitched http
+    // link must be offered too (and, per registration order, win the hover).
+    const t = termWithWidths([`  ${URL1}`, `  ${URL2}`])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    const link = t.linksOn(2).find((l) => l.text.startsWith('https://'))
+    expect(link).toEqual({ text: FULL, start: 3, end: 2 + URL2.length, startY: 1, endY: 2 })
+  })
+
+  it('does NOT stitch when the first row stops short of the right edge', () => {
+    // URL ended mid-row (padding beyond) — a next row starting with URL chars
+    // is unrelated text, not a continuation.
+    const t = fakeTerm([`see ${URL1}`, `${URL2}`])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    const http = t.linksOn(1).find((l) => l.text.startsWith('https://'))
+    // Still the plain per-row match, ending on row 1.
+    expect(http).toEqual({ text: URL1, start: 5, end: 4 + URL1.length, startY: 1, endY: 1 })
+    // And the continuation row offers no stitched link back up to it.
+    expect(t.linksOn(2).filter((l) => l.text.startsWith('https://'))).toEqual([])
+  })
+
+  it('stitches s3:// URIs across rows too (when the gate is open)', () => {
+    const S1 = 's3://example-bucket/sample_project/image_resolution_generalization_2026111'
+    const S2 = '1/deliveries/report_v3/index.html'
+    setOssConfigured(true)
+    const t = termWithWidths([`  ${S1}`, ` ${S2}`])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    const link = t.linksOn(1).find((l) => l.text.startsWith('s3://'))
+    expect(link).toEqual({ text: S1 + S2, start: 3, end: 1 + S2.length, startY: 1, endY: 2 })
+    setOssConfigured(false)
+  })
+
+  it('offers a wrapped S3 link when its end is left of its start', () => {
+    setOssConfigured(true)
+    const first = ' '.repeat(20) + 's3://example-bucket/reports/evaluation-summary-20261116/'
+    const t = termWithWidths([first, 'index.html'])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    expect(t.linksOn(1).find((l) => l.text.startsWith('s3://'))?.text)
+      .toBe('s3://example-bucket/reports/evaluation-summary-20261116/index.html')
+    setOssConfigured(false)
+  })
+
+  it('stitches across three rows when the URL is that long', () => {
+    const A = 'https://oss.example.com/bucket/'
+    const B = 'a'.repeat(50)
+    const C = 'b'.repeat(50)
+    const D = '/report.html'
+    const t = termWithWidths([A, B, C, D])
+    attachXtermFileLinks(t.term as never, 'sid-1')
+    const link = t.linksOn(1).find((l) => l.text.startsWith('https://'))
+    expect(link).toEqual({
+      text: A + B + C + D,
+      start: 1,
+      end: D.length,
+      startY: 1,
+      endY: 4,
+    })
   })
 })

@@ -342,3 +342,14 @@ def test_rail_index_truncates_snippets_and_caps_its_length():
 
 def test_rail_index_of_an_empty_transcript_is_empty():
     assert _idx([]) == []
+
+
+async def test_create_session_background_mode_is_off_unless_asked(client: AsyncClient, monkeypatch):
+    """Claude background mode is opt-in: omitted → False, explicit → passed."""
+    monkeypatch.delenv("CSM_ALLOW_ARBITRARY_ARGV", raising=False)
+    cwd = client._cwd  # type: ignore[attr-defined]
+    mgr = client._transport.app.state.session_manager  # type: ignore[attr-defined]
+    for payload, expected in (({}, False), ({"allow_background": True}, True)):
+        r = await client.post("/api/sessions", json={"cwd": cwd, "argv": ["claude"], **payload})
+        assert r.status_code == 200, r.text
+        assert mgr.spawn_calls[-1]["allow_background"] is expected

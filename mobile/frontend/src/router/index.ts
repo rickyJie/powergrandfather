@@ -32,6 +32,22 @@ const routes: RouteRecordRaw[] = [
     name: "chat",
     component: () => import("@/views/ChatView.vue"),
     meta: { title: "Session" },
+    // AMENDED 2026-09-08: a subagent gets a route, not a panel folded into the
+    // tool card — the phone would then need nested scrolling, and "what is
+    // open" would have a second source outside the route again.
+    //
+    // A CHILD route, so ChatView stays mounted underneath. The chat's scroll
+    // position lives in the component; a sibling route would unmount it and
+    // return the user to the bottom of a session they were reading in the
+    // middle of.
+    children: [
+      {
+        path: "a/:agentId",
+        name: "subagent",
+        component: () => import("@/views/SubagentView.vue"),
+        meta: { title: "Subagent" },
+      },
+    ],
   },
   {
     path: "/notifications",

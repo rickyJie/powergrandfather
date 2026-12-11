@@ -7,14 +7,19 @@ import { http } from "./client";
  * The percentages here are NOT a CSM estimate. ADR-0001 (no-quota-percentage)
  * forbids inventing a denominator, and it still holds — these come from
  * Claude Code's own `/usage` panel (codex: `/status`), scraped by the backend's
- * usage probe. Do not "clean this up" by deleting it on ADR-0001 grounds.
+ * usage probe. Codex uses its structured app-server quota API, with `/status`
+ * as an old-version fallback. Do not "clean this up" by deleting it on
+ * ADR-0001 grounds.
  */
 
-/** One probe result. Shape is shared by both agents; codex leaves session_* null. */
+/** One probe result. Shape is shared by both agents; either window may be absent. */
 export interface UsageSnapshot {
+  /** Timestamp of the values currently displayed. */
   ts: string;
+  /** Timestamp of the latest probe attempt; may be newer than ts after a failure. */
+  probe_ts?: string;
   agent: string;
-  /** 5h rolling window %, 0-100. Always null for codex — it has no 5h window. */
+  /** 5h rolling window %, 0-100. Some Codex plans expose only a weekly window. */
   session_pct: number | null;
   /** Human string straight from the CLI panel, e.g. "6pm (Asia/Shanghai)". */
   session_reset: string | null;

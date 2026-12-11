@@ -949,6 +949,17 @@ async def import_preview(module: str, agent: str, request: Request):
         return {"module": mod.value, "agent": agent, "entries": entries}
     if mod is SyncModule.SKILLS:
         return {"module": mod.value, "agent": agent, "entries": adapter.list_skills()}
+    if mod is SyncModule.MEMORY_STORE:
+        # Previewing this one needs a project_cwd (claude's store is
+        # per-project) and has its own confirm step, so it lives on the
+        # memory router rather than being half-answered here.
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "memory_store preview needs a project scope — use "
+                "POST /api/memory/ingest?agent=...&project_cwd=..."
+            ),
+        )
     raise HTTPException(status_code=500, detail="unreachable")
 
 

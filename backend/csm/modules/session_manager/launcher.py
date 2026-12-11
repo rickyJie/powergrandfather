@@ -66,7 +66,7 @@ def apply_launcher(launcher_id: str, agent: str, argv: list[str]) -> list[str]:
     if binary is None:
         raise LauncherError(
             f"launcher {launcher_id!r} is not installed "
-            f"({spec.bins[0]!r} not found on PATH)"
+            f"({spec.bins[0]!r} not found on PATH or in user install dirs)"
         )
     return build_spawn_argv(spec, binary, agent_argv=list(argv))
 

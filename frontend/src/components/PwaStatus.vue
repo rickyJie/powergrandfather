@@ -17,20 +17,45 @@ const iosHintDismissed = ref(localStorage.getItem('csm.pwa.ios-hint-dismissed') 
 const standalone = computed(() => isStandaloneDisplay())
 const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent)
 
-const { needRefresh, offlineReady, updateServiceWorker } = useRegisterSW({
+const { needRefresh, offlineReady } = useRegisterSW({
   onRegisterError(error) {
     console.warn('[pwa] service worker registration failed', error)
   },
 })
 
+// autoUpdate activates a new SW mid-session without reloading the page (the
+// running bundle — possibly with a live terminal — keeps executing until the
+// next navigation). Surface that state as the same "update ready" affordance
+// needRefresh used to cover in prompt mode: a banner with an explicit reload
+// button, never an automatic reload.
+const activatedUpdate = ref(false)
+let onControllerChange: () => void
+onMounted(() => {
+  const serviceWorker = navigator.serviceWorker
+  if (!serviceWorker) return
+  let hadController = Boolean(serviceWorker.controller)
+  onControllerChange = () => {
+    if (!serviceWorker.controller) return
+    if (hadController) activatedUpdate.value = true
+    hadController = true
+  }
+  serviceWorker.addEventListener('controllerchange', onControllerChange)
+})
+onBeforeUnmount(() => {
+  if (onControllerChange) {
+    navigator.serviceWorker?.removeEventListener('controllerchange', onControllerChange)
+  }
+})
+
 const showInstall = computed(() =>
   Boolean(installEvent.value) && !installDismissed.value && !standalone.value,
 )
+const showUpdate = computed(() => needRefresh.value || activatedUpdate.value)
 const showIosHint = computed(() =>
-  isIos && !standalone.value && !iosHintDismissed.value && !needRefresh.value,
+  isIos && !standalone.value && !iosHintDismissed.value && !showUpdate.value,
 )
 const visible = computed(() =>
-  needRefresh.value || offlineReady.value || showInstall.value || showIosHint.value,
+  showUpdate.value || offlineReady.value || showInstall.value || showIosHint.value,
 )
 
 function onBeforeInstallPrompt(event: Event) {
@@ -49,12 +74,19 @@ async function install() {
 
 function dismiss() {
   if (needRefresh.value) needRefresh.value = false
+  if (activatedUpdate.value) activatedUpdate.value = false
   if (offlineReady.value) offlineReady.value = false
   installDismissed.value = true
   if (showIosHint.value) {
     iosHintDismissed.value = true
     localStorage.setItem('csm.pwa.ios-hint-dismissed', '1')
   }
+}
+
+// autoUpdate: the waiting SW already activated (that's what raised the
+// banner); a plain reload is all that's left.
+function reload() {
+  window.location.reload()
 }
 
 onMounted(() => window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt))
@@ -64,18 +96,18 @@ onBeforeUnmount(() => window.removeEventListener('beforeinstallprompt', onBefore
 <template>
   <aside v-if="visible" class="pwa-status" role="status" aria-live="polite">
     <div class="pwa-status-copy">
-      <strong v-if="needRefresh">A new version of PowerGrandFather is available</strong>
+      <strong v-if="showUpdate">A new version of PowerGrandFather is available</strong>
       <strong v-else-if="showInstall">Install to your home screen</strong>
       <strong v-else-if="showIosHint">Add to your iPhone / iPad home screen</strong>
       <strong v-else>The app is ready</strong>
 
-      <span v-if="needRefresh">Refresh when you're not mid-terminal — your current session won't be interrupted.</span>
+      <span v-if="showUpdate">Refresh when you're not mid-terminal — your current session won't be interrupted.</span>
       <span v-else-if="showInstall">Once installed it launches in its own window.</span>
       <span v-else-if="showIosHint">Tap Safari's share button, then "Add to Home Screen".</span>
       <span v-else>The static UI is cached; live features still need a connection to the host.</span>
     </div>
     <div class="pwa-status-actions">
-      <button v-if="needRefresh" class="primary" @click="updateServiceWorker(true)">Refresh</button>
+      <button v-if="showUpdate" class="primary" @click="reload">Refresh</button>
       <button v-else-if="showInstall" class="primary" @click="install">Install</button>
       <button class="quiet" @click="dismiss">Later</button>
     </div>

@@ -18,7 +18,7 @@
 export interface ChipItem {
   sid: string
   title: string
-  /** running | idle | waiting_input | waiting_auth | exited | crashed */
+  /** starting | running | idle | waiting_input | waiting_auth | orphaned */
   status: string
   unreadCount: number
   isActive: boolean
@@ -50,11 +50,12 @@ const emit = defineEmits<{
 }>()
 
 // Map raw status → the dot modifier class the CSS knows about.
-// Mirrors stateTag() in Sessions.vue (waiting_input / waiting_auth → 'waiting').
+// Mirrors stateTag() in Sessions.vue for every status admitted to liveRows.
 function dotClass(status: string): string {
   if (status === 'waiting_input' || status === 'waiting_auth') return 'waiting'
-  if (status === 'running') return 'running'
+  if (status === 'running' || status === 'starting') return 'running'
   if (status === 'idle') return 'idle'
+  if (status === 'orphaned') return 'orphaned'
   return ''
 }
 
@@ -81,6 +82,7 @@ function formatCount(n: number): string {
           pinned: c.pinned,
           'has-unread': !c.isActive && (c.unreadCount > 0 || c.manualUnread),
           'has-waiting': c.status === 'waiting_auth' || c.status === 'waiting_input',
+          'has-orphaned': c.status === 'orphaned',
         }"
         :title="c.tooltip || c.title"
         @click="emit('select-chip', c.sid)"
@@ -105,6 +107,9 @@ function formatCount(n: number): string {
         No live sessions
       </div>
     </div>
+
+    <!-- Compact active-session status + details supplied by the parent. -->
+    <slot v-if="isTerminalMaxed" name="fullscreen-details" />
 
     <!-- Non-fullscreen: parent owns the left identity slot; this component
          only contributes the right-side action buttons. Rendered via a slot
@@ -143,7 +148,7 @@ function formatCount(n: number): string {
 .term-toolbar.fs-mode {
   gap: 6px;
   padding: 8px 12px 8px 16px;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .toolbar-right {
@@ -212,6 +217,9 @@ function formatCount(n: number): string {
 .fs-chip.has-waiting:not(.active):not(.has-unread) {
   border-color: var(--pastel-yellow-fg, #d1a441);
 }
+.fs-chip.has-orphaned:not(.active):not(.has-unread) {
+  border-color: var(--pastel-yellow-fg, #d1a441);
+}
 .fs-chip .fs-dot {
   width: 8px; height: 8px; border-radius: 50%;
   flex-shrink: 0;
@@ -219,6 +227,7 @@ function formatCount(n: number): string {
 }
 .fs-chip .fs-dot.running { background: var(--pastel-blue-fg, #4a7fbb); }
 .fs-chip .fs-dot.idle { background: var(--pastel-green-fg, #6a9a4a); }
+.fs-chip .fs-dot.orphaned { background: var(--pastel-yellow-fg, #d1a441); }
 .fs-chip .fs-dot.waiting {
   background: var(--pastel-yellow-fg, #d1a441);
   animation: fs-dot-pulse 1.4s ease-in-out infinite;

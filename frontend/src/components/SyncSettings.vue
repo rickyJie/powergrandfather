@@ -24,6 +24,13 @@
  *   4. Activity  — cross-source timeline (v1 activity + v2 agent_runs +
  *                  fanout_ledger non-done rows). Source badge + status
  *                  filter + inline retry/dismiss for ledger rows.
+ *   5. Memory    — the cross-agent memory STORE (`MemoryPanel.vue`).
+ *                  Deliberately not the same thing as the `memory` resource
+ *                  type on the Sync tab, which is a global instruction file
+ *                  resident in every prompt; that button is therefore
+ *                  labelled "Instructions (md)". Deep-linked as
+ *                  `?section=sync&tab=memory`, which is where the retired
+ *                  `/memory` route now points.
  *
  * Component is embedded inside Settings.vue at `section === 'sync'`.
  * `embedded` prop reserves the option for a standalone remount (not used
@@ -47,11 +54,48 @@ import {
   type SyncConfigEntry,
 } from '../api/sync'
 import { listBackends } from '../api/backends'
+import { useRoute, useRouter } from 'vue-router'
+import MemoryPanel from './MemoryPanel.vue'
 
 withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
 
-type Tab = 'sync' | 'schedule' | 'conflicts' | 'log'
-const tab = ref<Tab>('sync')
+type Tab = 'sync' | 'schedule' | 'conflicts' | 'log' | 'memory'
+const TABS: Tab[] = ['sync', 'schedule', 'conflicts', 'log', 'memory']
+
+// `?tab=` is read once, at setup. The only writer is the `/memory` redirect,
+// which resolves before this mounts; making it reactive would fight the
+// in-panel tab buttons, which deliberately don't touch the URL.
+const route = useRoute()
+const router = useRouter()
+const initialTab = (): Tab => {
+  const q = Array.isArray(route.query.tab) ? route.query.tab[0] : route.query.tab
+  return TABS.includes(q as Tab) ? (q as Tab) : 'sync'
+}
+const tab = ref<Tab>(initialTab())
+
+// …and then consumed. `Settings.vue` forwards `...route.query` when you
+// switch section, so a param that stays in the URL outlives its one job:
+// leave Sync for CLIs and come back and this component remounts, reads
+// `tab=memory` again, and yanks you off whichever tab you were on.
+onMounted(() => {
+  if (route.query.tab === undefined) return
+  const { tab: _drop, ...rest } = route.query
+  router.replace({ path: route.path, query: rest })
+})
+
+// Wire values are what the backend accepts and what the log rows carry;
+// `memory` reads as the memory store to anyone who just used the Memory
+// tab, and it is the opposite kind of thing. Display only — never send.
+const MODULE_LABEL: Record<string, string> = {
+  memory: 'instructions',
+  memory_store: 'memory store',
+}
+const moduleLabel = (m: string) => MODULE_LABEL[m] || m
+
+// Mount MemoryPanel on first open and keep it mounted (v-show below), so
+// flipping back to it doesn't re-issue its two GETs over the tunnel.
+// Flipped in the per-tab watcher further down.
+const memoryOpened = ref(tab.value === 'memory')
 
 // Sync tab: direction-first migration. Pick source → target, then the lists
 // show the SOURCE agent's resources for the chosen type.
@@ -152,6 +196,7 @@ async function ensurePolicyLoaded() {
 // Lazy-load per tab: only fetch a tab's data the first time it's opened.
 watch(tab, (t) => {
   if (t === 'log' && !logLoaded.value) loadLog()
+  if (t === 'memory') memoryOpened.value = true
 })
 
 // The union of every agent name we've seen: adapter registry ∪ agents already
@@ -547,7 +592,7 @@ const unifiedActivity = computed<UnifiedActivityRow[]>(() => {
   for (const a of activity.value) {
     out.push({
       key: `act:${a.id}`, source: 'v1-poll',
-      ts: a.ts, label: `${a.module} · ${a.agent} · ${a.action}${a.resource_id ? ` #${a.resource_id}` : ''}`,
+      ts: a.ts, label: `${moduleLabel(a.module)} · ${a.agent} · ${a.action}${a.resource_id ? ` #${a.resource_id}` : ''}`,
       status: a.status, duration_ms: a.duration_ms, error: null, raw: a,
     })
   }
@@ -617,6 +662,7 @@ onMounted(() => {
     <div class="toolbar">
       <div class="tabs">
         <button :class="{ active: tab === 'sync' }" @click="tab = 'sync'">Sync</button>
+        <button :class="{ active: tab === 'memory' }" @click="tab = 'memory'">Memory</button>
         <button :class="{ active: tab === 'conflicts' }" @click="tab = 'conflicts'">
           Conflicts<span v-if="totalPending" class="pill danger">{{ totalPending }}</span>
         </button>
@@ -646,7 +692,9 @@ onMounted(() => {
           hours
         </span>
         <span class="hint tiny">
-          {{ autoSyncOn ? 'all enrolled modules sync automatically' : 'off — use the manual migrate below to seed, or turn on to keep agents in sync' }}
+          {{ autoSyncOn
+            ? 'all modules sync automatically, memory store included'
+            : 'off — nothing syncs on a timer, including the memory store; seed manually below' }}
         </span>
       </div>
 
@@ -670,22 +718,27 @@ onMounted(() => {
       </div>
 
       <div class="type-toggle">
-        <button :class="{ active: syncType === 'memory' }" @click="syncType = 'memory'">Memory (md)</button>
+        <!-- Labelled "Instructions", not "Memory": this copies a file that is
+             resident in full on every turn. The Memory tab is the on-demand
+             store, and having both say "memory" hid exactly that difference. -->
+        <button :class="{ active: syncType === 'memory' }" @click="syncType = 'memory'">Instructions (md)</button>
         <button :class="{ active: syncType === 'skills' }" @click="syncType = 'skills'">Skills</button>
         <button :class="{ active: syncType === 'mcp' }" @click="syncType = 'mcp'">MCP</button>
       </div>
 
-      <!-- Memory -->
+      <!-- Instructions (the always-resident md file) -->
       <section v-if="syncType === 'memory'">
         <p class="hint">
-          Shares <strong>{{ syncSource || 'source' }}</strong>'s global memory file
-          (e.g. <code>~/.claude/CLAUDE.md</code>) into
+          Shares <strong>{{ syncSource || 'source' }}</strong>'s global instruction
+          file (e.g. <code>~/.claude/CLAUDE.md</code>) into
           <strong>{{ syncTarget || 'target' }}</strong> as a CSM-managed marker
           block. Your hand-written content on the target stays put — only the
-          block is inserted / updated.
+          block is inserted / updated. Every line costs context on every turn;
+          for facts that should be looked up instead, use the
+          <button class="linklike" @click="tab = 'memory'">Memory</button> tab.
         </p>
         <button class="primary" @click="runMigrate" :disabled="migrateBusy">
-          {{ migrateBusy ? '…' : `Migrate memory: ${syncSource || '?'} → ${syncTarget || '?'}` }}
+          {{ migrateBusy ? '…' : `Migrate instructions: ${syncSource || '?'} → ${syncTarget || '?'}` }}
         </button>
       </section>
 
@@ -868,6 +921,11 @@ onMounted(() => {
       </table>
       <div v-else class="empty">No activity matches the filter.</div>
     </div>
+
+    <!-- ===== Memory (cross-agent memory store) ===== -->
+    <div v-if="memoryOpened" v-show="tab === 'memory'" class="pane">
+      <MemoryPanel :active="tab === 'memory'" />
+    </div>
   </div>
 </template>
 
@@ -927,6 +985,10 @@ hr.soft { border: none; border-top: 1px solid var(--line-soft, #eee); margin: 14
 .dir-bar { display: flex; align-items: center; gap: 10px; margin: 4px 0 12px; flex-wrap: wrap; font-weight: 600; }
 .dir-bar select { font-weight: 400; }
 .dir-bar .swap { font-size: 15px; }
+.linklike {
+  border: none; background: none; padding: 0; font: inherit; cursor: pointer;
+  color: var(--primary, #1989fa); text-decoration: underline;
+}
 .type-toggle { display: inline-flex; gap: 0; margin-bottom: 12px; border: 1px solid var(--line, #ddd); border-radius: 8px; overflow: hidden; }
 .type-toggle button { border: none; background: transparent; padding: 6px 14px; cursor: pointer; border-right: 1px solid var(--line-soft, #eee); }
 .type-toggle button:last-child { border-right: none; }

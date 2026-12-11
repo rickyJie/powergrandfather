@@ -30,18 +30,25 @@ afterEach(() => {
 })
 
 describe('POLL_GET_MAX_MS', () => {
-  it('covers a full pollGet chain: the attempt plus its one retry', () => {
-    expect(POLL_GET_MAX_MS).toBe(POLL_TIMEOUT_MS * 2)
-  })
-
-  it('leaves room for the retry pollGet actually makes', async () => {
-    // Two transport failures — proves the chain is 2 attempts, not 1, so the
-    // "* 2" above is derived from behaviour rather than assumed.
+  it('covers every attempt pollGet will make, plus the pauses between them', async () => {
+    // Derived from behaviour, not assumed: drive the chain to exhaustion and
+    // check the budget against the attempts it actually took. A budget short
+    // of the real chain is how the Sessions list used to cut off a recovery
+    // that was already in flight and report it as a timeout.
     const get = vi.spyOn(http, 'get').mockRejectedValue(transportError())
 
     await expect(pollGet('/api/sessions')).rejects.toThrow()
 
-    expect(get).toHaveBeenCalledTimes(2)
+    const attempts = get.mock.calls.length
+    expect(attempts).toBeGreaterThanOrEqual(2)
+    expect(POLL_GET_MAX_MS).toBeGreaterThanOrEqual(POLL_TIMEOUT_MS * attempts)
+  })
+
+  it('fails fast enough to be worth retrying at all', () => {
+    // A wedged request is delivered when the client aborts, so this constant
+    // is the recovery latency. Keep the whole chain well under the 30s global
+    // timeout it exists to avoid.
+    expect(POLL_GET_MAX_MS).toBeLessThan(30_000)
   })
 })
 

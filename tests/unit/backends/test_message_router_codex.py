@@ -132,7 +132,7 @@ def test_output_closes_the_card_it_belongs_to():
     assert len(r) == 1
     assert r[0] == {
         "type": "tool_use_result", "ts": "2026-08-25T03:34:12Z",
-        "tool_id": "call_1", "ok": True, "preview": "42 passed",
+        "tool_id": "call_1", "ok": None, "preview": "42 passed", "pending_resolved": True,
     }
 
 
@@ -245,4 +245,3 @@ def test_inner_step_records_no_longer_double_render():
         "type": "event_msg",
         "payload": {"type": "web_search_end", "query": "q", "call_id": "exec-2"},
     }) == []
-

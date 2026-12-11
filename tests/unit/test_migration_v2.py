@@ -418,3 +418,43 @@ def test_pre_existing_backend_claude_row_survives_upgrade(alembic_cfg, tmp_path)
         )).one()
     assert row[0] == "legacy-sid"
     assert row[1] == "claude"
+
+
+def test_runtime_identity_backfill_preserves_resume_chain(alembic_cfg, tmp_path):
+    command.upgrade(alembic_cfg, "b2c3d4e5f610")
+    db_file = tmp_path / "test.db"
+    engine = create_engine(f"sqlite:///{db_file}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO session (id, title, cwd, status, type, started_at, "
+            "agent, tags, unread_count, ring_buffer_offset, pinned, "
+            "manual_unread, highlighted, title_manual, allow_background, "
+            "superseded_by) VALUES "
+            "('old', 'old title', '/tmp', 'exited', 'interactive', "
+            "'2026-09-01 10:00:00', 'codex', '[]', 0, 0, 0, 0, 0, 0, 0, "
+            "'new'), "
+            "('new', 'new title', '/tmp', 'running', 'interactive', "
+            "'2026-09-01 11:00:00', 'codex', '[]', 2, 0, 0, 0, 0, 1, 0, "
+            "NULL)"
+        ))
+    engine.dispose()
+
+    command.upgrade(alembic_cfg, "head")
+    engine = create_engine(f"sqlite:///{db_file}")
+    with engine.connect() as conn:
+        conversations = list(conn.execute(text(
+            "SELECT id, title, title_manual, unread_count FROM conversation"
+        )))
+        bindings = list(conn.execute(text(
+            "SELECT session_id, conversation_id, runtime_epoch, profile_id, "
+            "control_kind, event_kind FROM runtime_binding "
+            "ORDER BY runtime_epoch"
+        )))
+    assert len(conversations) == 1
+    assert tuple(conversations[0][1:]) == ("new title", 1, 2)
+    assert [row[0] for row in bindings] == ["old", "new"]
+    assert [row[2] for row in bindings] == [1, 2]
+    assert len({row[1] for row in bindings}) == 1
+    assert all(row[3:] == (
+        "classic-pty-artifact-v1", "pty", "artifact"
+    ) for row in bindings)

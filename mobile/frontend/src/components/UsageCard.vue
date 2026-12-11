@@ -33,10 +33,10 @@ const tierLabel = computed(() => {
 });
 
 /**
- * Codex has no 5h window at all — the backend leaves session_* null on purpose.
- * "No such window" is a different statement from "0% used" and from "the probe
- * failed", so it gets a line of its own rather than an empty bar reading as
- * plenty of headroom.
+ * Some Codex plans have no 5h window, so the backend may leave session_* null.
+ * "No such window" is a different statement from "0% used" and from "the
+ * probe failed", so it gets a line of its own rather than an empty bar reading
+ * as plenty of headroom.
  */
 const hasSessionWindow = computed(
   () => !(agent.value === "codex" && snap.value?.session_pct == null)

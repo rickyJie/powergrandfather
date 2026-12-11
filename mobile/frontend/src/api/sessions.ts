@@ -22,6 +22,8 @@ function newMsgId(): string {
 /** Mirrors backend Session serialization. Fields mobile never reads are kept
  *  optional so an evolving backend response still parses. */
 export interface SessionRow {
+  /** Native history is viewable while input remains in the desktop TUI. */
+  native_history?: boolean;
   id: string;
   title: string | null;
   /** True only when the user explicitly named/renamed this session in CSM. */
@@ -58,6 +60,32 @@ export interface SessionRow {
    *  Reads still work (shared JSONL) but writes must target the live head, so
    *  the UI follows this chain. Null on the live head. */
   superseded_by?: string | null;
+  /** Immutable runtime negotiation snapshot. Older servers omit it. */
+  runtime?: SessionRuntime | null;
+}
+
+export interface SessionRuntime {
+  binding_id: string;
+  conversation_id: string;
+  runtime_epoch: number;
+  profile_id: string;
+  profile_schema_version: number;
+  control: "pty" | "acp" | "ndjson";
+  events: "artifact" | "acp" | "ndjson" | "none";
+  protocol_version: string | null;
+  features: string[];
+}
+
+const LEGACY_STRUCTURED_AGENTS = new Set(["claude", "codex"]);
+
+/** Session snapshot is authoritative; agent names only support old servers. */
+export function supportsStructuredMessages(row: SessionRow | null): boolean {
+  if (!row) return false;
+  if (row.native_history) return true;
+  if (row.runtime) {
+    return row.runtime.features.includes("structured_messages");
+  }
+  return LEGACY_STRUCTURED_AGENTS.has(row.agent ?? row.backend ?? "claude");
 }
 
 export interface CreateSessionPayload {
@@ -69,6 +97,8 @@ export interface CreateSessionPayload {
   session_project_id?: string | null;
   /** Explicit agent override; omit to use the user default. */
   agent?: string;
+  profile_id?: string;
+  start_async?: boolean;
 }
 
 /**
@@ -117,6 +147,11 @@ export interface ListParams {
   limit?: number;
   offset?: number;
   agent?: string;
+  /** `ended_at` sorts by when a session FINISHED, which is the only correct
+   *  order for a "recently closed" list — a session opened three weeks ago
+   *  and closed minutes ago outranks one opened and closed yesterday, and the
+   *  default start-order buries it. */
+  order?: "started_at" | "ended_at";
 }
 
 export const sessionsApi = {
@@ -141,8 +176,10 @@ export const sessionsApi = {
 
   /** Resume an ended session in a fresh PTY (`claude --resume <uuid>`). Returns
    *  the new session row. Only valid when external_session_id + jsonl present. */
-  resume: async (sid: string) =>
-    (await http.post(`/api/sessions/${sid}/resume`)).data as SessionRow,
+  resume: async (sid: string, startAsync = false) =>
+    (await http.post(`/api/sessions/${sid}/resume`, null, {
+      params: startAsync ? { start_async: true } : undefined,
+    })).data as SessionRow,
 
   /** Write a line of user text to a live claude session's PTY stdin (chat).
    *  Carries a client-generated idempotency key so a tunnel-dropped response
@@ -164,6 +201,11 @@ export const sessionsApi = {
    *  (AskUserQuestion / plan approval): digits, ESC[B (down arrow), bare \r. */
   sendKeys: async (sid: string, text: string) =>
     (await http.post(`/api/sessions/${sid}/message`, { text, raw: true })).data,
+
+  answerChoice: async (sid: string, toolId: string, step: number, text: string, raw: boolean) =>
+    (await http.post(`/api/sessions/${sid}/message`, {
+      text, raw, choice_tool_id: toolId, choice_step: step, client_msg_id: newMsgId(),
+    }, { __idempotent: true } as Parameters<typeof http.post>[2] & { __idempotent: boolean })).data,
 
   /** Archive / unarchive a session (hides it from the default list). */
   setArchived: async (sid: string, archived: boolean) =>
@@ -212,10 +254,5 @@ export function stripAnsi(s: string): string {
   return s.replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, "");
 }
 
-// `isTuiSession()` lived here to decide whether to show the degrade card.
-// It was never called (the only gate was ChatView's own `isCodex`), and its
-// premise — "codex is a TUI, therefore unrenderable" — was wrong twice over:
-// interactive claude is a TUI too and chats fine, because what mobile renders
-// is the transcript, not the terminal. Chattability is now decided by whether
-// route_record() can parse the agent's transcript (ChatView.CHATTABLE_AGENTS,
-// mirroring the backend's _CHATTABLE_AGENTS). Removed 2026-08-24.
+// Raw terminal vs bubble chat is decided by the persisted runtime feature
+// snapshot above. The agent-name fallback exists only for old backend payloads.

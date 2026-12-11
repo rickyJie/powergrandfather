@@ -22,9 +22,9 @@ Design notes:
 - No caching. `enabled()` re-reads env vars each call; n<=~5 adapters,
   cost is trivial and hot-swap (test toggles env inside a test) works.
 
-- No thread lock. Registration happens at lifespan start (single-threaded);
-  reads at request time are ok because dict reads are atomic in CPython
-  and we never mutate the set after startup.
+- No thread lock. Startup registration and catalogue refresh both run
+  synchronously on the application's event loop, with no await between the
+  duplicate check and dict write. Reads remain ordinary dict operations.
 """
 from __future__ import annotations
 
@@ -44,8 +44,16 @@ class AdapterRegistry:
         adapter = registry.get("claude")
     """
 
-    def __init__(self, adapters: list[CLIAdapter] | None = None):
+    def __init__(
+        self,
+        adapters: list[CLIAdapter] | None = None,
+        *,
+        catalogue_refresh: bool = False,
+    ):
         self._by_name: dict[str, CLIAdapter] = {}
+        # Production's default registry opts in. Small/test registries stay
+        # deterministic and must not absorb tools installed on the host.
+        self.catalogue_refresh_enabled = catalogue_refresh
         for a in adapters or []:
             self.register(a)
 

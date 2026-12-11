@@ -56,16 +56,17 @@ describe('AgentSelector grouping', () => {
     expect(groups[0].findAll('option').map(o => o.attributes('value'))).toEqual(['claude'])
   })
 
-  it('warns in the group label that the second tier loses the message stream', async () => {
-    // The cost has to be readable at the moment of choosing. Discovering it
-    // afterwards reads as a bug in CSM rather than a property of the CLI.
+  it('groups native terminal CLIs without falsely declaring resume unavailable', async () => {
     const w = await mountWith([
       backend('claude', ['transcript']),
       backend('aider', []),
+      backend('opencode', ['interactive_stream', 'resume_session']),
     ])
     const label = w.findAll('optgroup')[1].attributes('label') ?? ''
-    expect(label).toMatch(/no message stream/i)
-    expect(label).toMatch(/resume/i)
+    expect(label).toMatch(/terminal/i)
+    expect(label).not.toMatch(/no .*resume/i)
+    expect(w.findAll('optgroup')[1].findAll('option').map(o => o.attributes('value')))
+      .toContain('opencode')
   })
 
   it('renders no second group when only full agents exist', async () => {

@@ -61,12 +61,14 @@ class WorktimeTracker:
         self._sub_id: str | None = None
         # external_session_id -> row_id of open work_interval
         self._open: dict[str, str] = {}
+        self._codex_turns: dict[str, str | None] = {}
         self._sweep_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         self._sub_id = self._es.subscribe(
             [
                 EventType.MESSAGE_USER_SENT,
+                EventType.SESSION_TURN_STARTED,
                 EventType.MESSAGE_ASSISTANT_DONE,
                 EventType.SESSION_INTERRUPTED,
                 EventType.SESSION_ENDED,
@@ -90,16 +92,29 @@ class WorktimeTracker:
 
     async def _on_event(self, event: Event) -> None:
         try:
-            if event.type == EventType.MESSAGE_USER_SENT:
+            if event.type == EventType.SESSION_TURN_STARTED:
+                sid = event.session_id
+                turn = event.payload.get("turn_id")
+                if sid in self._codex_turns and self._codex_turns[sid] == turn:
+                    return
+                self._codex_turns[sid] = turn
+                await self._open_interval(event)
+            elif event.type == EventType.MESSAGE_USER_SENT:
+                if event.payload.get("backend") == "codex" and event.session_id in self._codex_turns:
+                    return
                 await self._open_interval(event)
             elif event.type in (
                 EventType.MESSAGE_ASSISTANT_DONE,
                 EventType.SESSION_INTERRUPTED,
             ):
+                turn = event.payload.get("turn_id")
+                if turn and event.session_id in self._codex_turns and turn != self._codex_turns[event.session_id]:
+                    return
                 # Interrupt ends the turn just like a normal assistant-done —
                 # close (non-terminal) so a fresh USER_SENT opens a new one.
                 await self._close_interval(event)
             elif event.type in (EventType.SESSION_ENDED, EventType.SESSION_CRASHED):
+                self._codex_turns.pop(event.session_id, None)
                 await self._close_interval(event, terminal=True)
         except Exception:
             # EventStream contract: never break the stream.

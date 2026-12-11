@@ -3,6 +3,16 @@ from csm.models.agent import AgentConversation, AgentDefinition
 from csm.models.agent_alert_rule import AgentAlertRule
 from csm.models.base import Base
 from csm.models.budget import Budget
+from csm.models.conversation import (
+    Conversation,
+    ConversationChange,
+    ConversationItem,
+    ConversationTurn,
+    RuntimeBinding,
+    RuntimeCommand,
+    RuntimeInteraction,
+    SourceUpdateReceipt,
+)
 
 # --- Multi-agent sync subsystem (P0 v3) --------------------------
 from csm.models.drift_record import DriftRecord
@@ -13,6 +23,7 @@ from csm.models.hourly_rollup import HourlyRollup
 from csm.models.instruction import Instruction
 from csm.models.lark_settings import LarkSettings
 from csm.models.mcp_server import McpServer
+from csm.models.memory_entry import MemoryEntry
 from csm.models.mission import Mission, MissionStatus
 from csm.models.notification import Notification
 from csm.models.output import Output
@@ -46,6 +57,14 @@ from csm.models.workflow_definition import WorkflowDefinition, WorkflowReviewSta
 __all__ = [
     "Base",
     "Session",
+    "Conversation",
+    "RuntimeBinding",
+    "ConversationTurn",
+    "ConversationItem",
+    "SourceUpdateReceipt",
+    "ConversationChange",
+    "RuntimeCommand",
+    "RuntimeInteraction",
     "SessionFileTouch",
     "SessionCli",
     "SessionProject",
@@ -93,4 +112,6 @@ __all__ = [
     "PendingDecision",
     "SyncPolicy",
     "FanoutLedger",
+    # Cross-agent memory store (v3)
+    "MemoryEntry",
 ]

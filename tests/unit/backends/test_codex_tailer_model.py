@@ -62,11 +62,8 @@ def test_model_from_session_meta_still_works(tmp_path):
     assert records[1].model == "gpt-4o"
 
 
-def test_first_model_wins(tmp_path):
-    """If turn_context switches model mid-session, the first-seen model
-    stays. Attribution is best-effort — a session that starts with
-    gpt-5 and switches to gpt-4o mid-way still counts as gpt-5 in
-    our books. Documented behavior; keeps things simple."""
+def test_turn_context_updates_model(tmp_path):
+    """Usage follows a model switch in the next turn."""
     (tmp_path / "sessions").mkdir()
     p = tmp_path / "sessions" / "rollout-z.jsonl"
     _write(p, [
@@ -77,4 +74,25 @@ def test_first_model_wins(tmp_path):
     tailer = CodexRolloutTailer(tmp_path / "sessions")
     records = tailer.scan_once()
     assert records[1].model == "gpt-5"
-    assert records[2].model == "gpt-5"   # first-model-wins
+    assert records[2].model == "gpt-4o"
+
+
+def test_model_switch_survives_restore_and_resets_after_truncation(tmp_path):
+    root = tmp_path / "sessions"
+    root.mkdir()
+    path = root / "rollout-model.jsonl"
+    _write(path, [
+        {"type": "session_meta", "payload": {"id": "s1", "cwd": "/x"}},
+        {"type": "turn_context", "payload": {"model": "old"}},
+        {"type": "world_state", "payload": {"padding": "x" * 1000}},
+    ])
+    tailer = CodexRolloutTailer(root)
+    tailer.scan_once()
+    restored = CodexRolloutTailer(root)
+    restored.restore(tailer.snapshot())
+    with path.open("a") as f:
+        f.write(json.dumps({"type": "turn_context", "payload": {"model": "new"}}) + "\n")
+        f.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count"}}) + "\n")
+    assert restored.scan_once()[-1].model == "new"
+    _write(path, [{"type": "session_meta", "payload": {"id": "s2", "cwd": "/y", "model": "replacement"}}])
+    assert restored.scan_once()[0].model == "replacement"

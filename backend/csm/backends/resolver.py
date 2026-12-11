@@ -11,6 +11,8 @@ Precedence chain (highest to lowest):
     3. `user_default`    — UserPreference.default_agent (always present)
 
 Contract:
+    - An unknown explicit name gets one catalogue refresh first, allowing a
+      known CLI installed after backend startup to become immediately usable.
     - Invalid `explicit` (name not in registry) raises `UnknownAgentError`.
       API layer maps to HTTP 400. Silent fall-through would produce
       "why is this session running claude when I asked for codex" bugs
@@ -39,6 +41,12 @@ def resolve_agent(
     Raises `UnknownAgentError` if `explicit` is a non-registered name.
     """
     if explicit is not None:
+        if explicit not in registry:
+            # A known catalogue CLI may have been installed after backend
+            # startup. Refresh only on a miss, keeping the common path cheap.
+            from csm.backends import refresh_catalogue_adapters
+
+            refresh_catalogue_adapters(registry)
         if explicit not in registry:
             raise UnknownAgentError(explicit, known=registry.names())
         return explicit

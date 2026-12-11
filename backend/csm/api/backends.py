@@ -30,9 +30,10 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
 
-from csm.backends import AdapterRegistry
+from csm.backends import AdapterRegistry, refresh_catalogue_adapters
 from csm.backends.base import flag_to_dict
 from csm.backends.registry import is_agent_enabled
+from csm.runtime import runtime_profile_to_dict
 
 router = APIRouter(prefix="/api/backends", tags=["backends"])
 
@@ -44,6 +45,7 @@ def _registry(request: Request) -> AdapterRegistry:
             status_code=503,
             detail="adapter registry not initialized",
         )
+    refresh_catalogue_adapters(reg)
     return reg
 
 
@@ -81,6 +83,11 @@ def _serialize_backend(adapter, *, include_ui_schema: bool = True) -> dict:
             body["flags_schema"] = [flag_to_dict(f) for f in adapter.flags_schema()]
         except (AttributeError, NotImplementedError):
             body["flags_schema"] = []
+        spec = getattr(adapter, "spec", None)
+        body["runtime_profiles"] = [
+            runtime_profile_to_dict(profile)
+            for profile in getattr(spec, "profiles", ())
+        ]
     return body
 
 

@@ -1,9 +1,9 @@
 """`/api/session-clis` — the agent-CLI catalogue, as the session module sees it.
 
-Distinct from `/api/backends`, and the split is the point. `/api/backends`
-answers "which full agents does CSM understand" — claude and codex, the two the
-whole product is built around. This endpoint answers "what else can the session
-module put in a PTY", which is a strictly weaker claim: spawnable, nothing more.
+Distinct from `/api/backends`, which reports registered adapters and their
+probe state. This endpoint reports the curated CLI catalogue, user overrides,
+installed binaries, and optional runtime profiles. An external CLI can offer
+ACP chat while its legacy adapter still handles PTY input.
 
 Settings renders both, merged, so the difference is visible where the choice is
 made rather than discovered afterwards.
@@ -34,6 +34,7 @@ from csm.backends.catalogue import (
     resolve_binary,
 )
 from csm.models import SessionCli
+from csm.runtime import runtime_profile_to_dict
 
 router = APIRouter(prefix="/api/session-clis", tags=["session-clis"])
 
@@ -78,10 +79,12 @@ def _serialize(spec: CliSpec, *, enabled: bool, user_defined: bool) -> dict[str,
         "installed": found.installed,
         "path": found.path,
         "evidence": list(found.evidence),
-        # Spelled out rather than left implied: an external CLI is a terminal
-        # and nothing more, and the user should read that before picking it,
-        # not after wondering where the message stream went.
-        "capabilities": [] if spec.kind == "external" else ["inherits_wrapped_agent"],
+        "capabilities": (
+            sorted(feature.value for profile in spec.profiles if profile.recommended
+                   for feature in profile.features)
+            if spec.kind == "external" else ["inherits_wrapped_agent"]
+        ),
+        "runtime_profiles": [runtime_profile_to_dict(profile) for profile in spec.profiles],
     }
 
 
@@ -195,7 +198,8 @@ async def add_custom_cli(body: CustomCliIn, request: Request) -> dict[str, Any]:
     )
     if resolve_binary(spec) is None:
         raise HTTPException(
-            status_code=400, detail=f"{body.bin!r} not found on PATH"
+            status_code=400,
+            detail=f"{body.bin!r} not found on PATH or in user install dirs",
         )
     sm = _sm(request)
     async with sm() as db:

@@ -1,20 +1,34 @@
 package com.csm.mobile
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Message
 import android.view.MenuItem
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import androidx.lifecycle.lifecycleScope
 import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebViewFeature
 import com.csm.mobile.databinding.ActivityWebViewBinding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
 
 /**
  * Full-screen WebView. Loads `http://localhost:<localPort>/m/{path}`.
@@ -37,6 +51,9 @@ class WebViewActivity : AppCompatActivity() {
     private var deepPath: String = "/"
     private var accessToken: String = ""
     private var firstLoadDone: Boolean = false
+    private var ossBase: String? = null
+    private var ossLookup: Job? = null
+    private val ossLinkScript by lazy { assets.open("oss-links.js").bufferedReader().use { it.readText() } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,9 +66,11 @@ class WebViewActivity : AppCompatActivity() {
         val profile = ConfigStore.load() ?: run { finish(); return }
         localPort = profile.localPort
         accessToken = profile.accessToken
-        deepPath = intent?.getStringExtra(EXTRA_PATH) ?: "/"
+        deepPath = savedInstanceState?.getString(STATE_CHAT_PATH)
+            ?: intent?.getStringExtra(EXTRA_PATH) ?: "/"
 
         configureWebView()
+        if (ConfigStore.ossEnabled.value) loadOssBase()
         // Pull-to-refresh is DISABLED: the SPA scrolls internally (it is a full
         // 100dvh app whose message list is the scroller, so webview.scrollY stays
         // 0), which made SwipeRefresh fire on every pull-down and STEAL the
@@ -60,6 +79,14 @@ class WebViewActivity : AppCompatActivity() {
         // reconnect/relaunch is the manual "reload" path.
         binding.swipe.isEnabled = false
         observeTunnelState()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        // A memory-pressure recreation should also return to the open session.
+        val uri = binding.webview.url?.let(Uri::parse)
+        val path = uri?.takeIf(::isChatOrigin)?.encodedPath?.removePrefix("/m")
+        outState.putString(STATE_CHAT_PATH, path ?: deepPath)
+        super.onSaveInstanceState(outState)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -74,6 +101,14 @@ class WebViewActivity : AppCompatActivity() {
             loadWithOverviewMode = true
             cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = "$userAgentString CSMTunnel/${BuildConfig.VERSION_NAME}"
+            // Without these two a WebView refuses to create a second browsing
+            // context at all, and it does so SILENTLY — no error, no request,
+            // nothing in any log. That is why "Open in browser" and every
+            // target="_blank" link in a chat message did nothing on the phone.
+            // They only make the attempt reach `onCreateWindow` below, which
+            // is where the decision is actually made.
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = true
         }
         // Enable service workers so the mobile PWA's Workbox precache registers
         // inside the WebView — without a ServiceWorkerController the SW silently
@@ -94,9 +129,166 @@ class WebViewActivity : AppCompatActivity() {
                 binding.progressBar.hide()
                 binding.swipe.isRefreshing = false
                 firstLoadDone = true
+                if (url != null && isChatOrigin(Uri.parse(url))) {
+                    installOssLinks()
+                    loadOssBase()
+                }
+            }
+
+            /**
+             * Anything that is not the console itself belongs to the phone.
+             *
+             * An arXiv link in a chat message used to load INSIDE this
+             * WebView, replacing the SPA — live socket, transcript, scroll
+             * position and all — with a web page, and the only way back was
+             * the hardware Back button. The console is the thing this
+             * activity hosts; everything else is a visit somewhere.
+             */
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest,
+            ): Boolean {
+                val uri = request.url
+                if (request.isForMainFrame && isChatOrigin(uri) && uri.path == OSS_NAVIGATION_PATH) {
+                    if (view.url?.let { isChatOrigin(Uri.parse(it)) } == true) {
+                        uri.getQueryParameter("uri")?.let(::openOssLink)
+                    }
+                    return true
+                }
+                if (isConsole(uri)) return false
+                openExternally(uri)
+                return true
             }
         }
+
+        /**
+         * `window.open` / `target="_blank"`, answered by leaving the app.
+         *
+         * The URL is not handed to us — it arrives as a navigation on the new
+         * window — so the recipe is to give the engine a throwaway WebView,
+         * catch its first load, and fire the intent from there. Returning
+         * false instead (the default) is what made every one of these vanish
+         * without a trace.
+         */
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(
+                view: WebView,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message,
+            ): Boolean {
+                val scratch = WebView(view.context)
+                scratch.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        v: WebView,
+                        request: WebResourceRequest,
+                    ): Boolean {
+                        openExternally(request.url)
+                        // Destroying a WebView from inside its own callback
+                        // crashes; hand it back to the looper.
+                        v.post { v.destroy() }
+                        return true
+                    }
+                }
+                (resultMsg.obj as WebView.WebViewTransport).webView = scratch
+                resultMsg.sendToTarget()
+                return true
+            }
+        }
+
+        /**
+         * Downloads, which Android WebView drops on the floor by default.
+         *
+         * It has no PDF renderer, so `application/pdf` is classified as a
+         * download rather than a navigation — and a WebView with no
+         * DownloadListener discards a download SILENTLY. Handing the URL to
+         * the system lets whatever the user has installed open it.
+         */
+        wv.setDownloadListener { url, _, _, _, _ ->
+            openExternally(Uri.parse(url))
+        }
+
         wv.postDelayed({ wv.loadUrl(loadUrl(includeToken = accessToken.isNotBlank())) }, 300)
+    }
+
+    /** Is this the local console, i.e. the thing this activity exists to show? */
+    private fun isConsole(uri: Uri): Boolean {
+        val host = uri.host ?: return false
+        if (host != "localhost" && host != "127.0.0.1") return false
+        return uri.port == localPort || uri.port == -1
+    }
+
+    private fun isChatOrigin(uri: Uri): Boolean =
+        uri.scheme == "http" && uri.host == "localhost" && uri.port == localPort &&
+            (uri.path == "/m" || uri.path?.startsWith("/m/") == true)
+
+    private fun loadOssBase() {
+        if (!ConfigStore.ossEnabled.value || ossBase != null || ossLookup?.isActive == true) return
+        ossLookup = lifecycleScope.launch {
+            ossBase = withContext(Dispatchers.IO) {
+                // The existing redirect knows the configured OSS gateway.
+                // Read its Location without following it from the phone.
+                val probeKey = "__csm_oss_link_probe__"
+                val request = Request.Builder()
+                    .url("http://localhost:$localPort/api/files/oss-redirect?uri=s3%3A%2F%2F$probeKey")
+                    .apply { if (accessToken.isNotBlank()) header("x-csm-token", accessToken) }
+                    .build()
+                val client = OkHttpClient.Builder()
+                    .proxy(Proxy.NO_PROXY)
+                    .followRedirects(false)
+                    .callTimeout(4, TimeUnit.SECONDS)
+                    .build()
+                runCatching {
+                    client.newCall(request).execute().use { response ->
+                        response.header("Location")?.takeIf { response.code == 302 && it.endsWith("/$probeKey") }
+                            ?.removeSuffix("/$probeKey")
+                            ?.takeIf { Uri.parse(it).scheme in setOf("http", "https") }
+                    }
+                }.getOrNull()
+            }
+            if (firstLoadDone) installOssLinks()
+        }
+    }
+
+    private fun installOssLinks() {
+        val view = binding.webview
+        if (!ConfigStore.ossEnabled.value || view.url?.let { isChatOrigin(Uri.parse(it)) } != true) return
+        val base = JSONObject.quote(ossBase.orEmpty())
+        view.evaluateJavascript("$ossLinkScript\nwindow.csmOssLinks($base);", null)
+    }
+
+    private fun openOssLink(address: String) {
+        if (!ConfigStore.ossEnabled.value) return
+        val uri = Uri.parse(address)
+        if (uri.scheme != "s3" && !matchesOssBase(uri)) return
+        if (TunnelStateBus.ossState.value != OssTunnelStatus.READY) {
+            Toast.makeText(this, R.string.toast_oss_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val profile = ConfigStore.load() ?: return
+        val port = ConfigStore.ossLocalPort(profile)
+        startActivity(OssReaderActivity.intent(this, port, address))
+    }
+
+    private fun matchesOssBase(uri: Uri): Boolean {
+        val base = ossBase?.let(Uri::parse) ?: return false
+        val port = if (uri.port != -1) uri.port else if (uri.scheme == "https") 443 else 80
+        val basePort = if (base.port != -1) base.port else if (base.scheme == "https") 443 else 80
+        return uri.scheme == base.scheme && uri.userInfo == null &&
+            !base.host.isNullOrBlank() && uri.host.equals(base.host, ignoreCase = true) && port == basePort &&
+            uri.encodedPath?.startsWith(base.encodedPath.orEmpty().trimEnd('/') + "/") == true
+    }
+
+    private fun openExternally(uri: Uri) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        } catch (e: ActivityNotFoundException) {
+            // No browser, or a scheme nothing claims. Saying so beats the
+            // silence this whole change is about.
+            Toast.makeText(this, "没有应用能打开这个链接", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun observeTunnelState() {
@@ -209,5 +401,7 @@ class WebViewActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_PATH = "csm_mobile_path"
+        private const val STATE_CHAT_PATH = "csm_active_chat_path"
+        private const val OSS_NAVIGATION_PATH = "/m/_connector/oss"
     }
 }

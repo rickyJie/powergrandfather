@@ -32,11 +32,11 @@ function currentToken(): string | null {
   }
 }
 
-function buildWsUrl(path: string): string {
+export function buildWsUrl(path: string): string {
   const scheme = window.location.protocol === "https:" ? "wss" : "ws";
   const host = window.location.host;
   const token = currentToken();
-  const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+  const qs = token ? `${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}` : "";
   return `${scheme}://${host}${path}${qs}`;
 }
 
@@ -105,7 +105,7 @@ export class ChatWebSocket {
   private visibilityHandler: () => void;
 
   constructor(
-    private readonly path: string,
+    private readonly path: string | (() => string),
     private readonly opts: ChatWebSocketOptions = {}
   ) {
     this.visibilityHandler = () => {
@@ -140,7 +140,7 @@ export class ChatWebSocket {
 
   private connect() {
     if (this.closed) return;
-    const url = buildWsUrl(this.path);
+    const url = buildWsUrl(typeof this.path === "function" ? this.path() : this.path);
     this.ws = new WebSocket(url);
 
     this.ws.onopen = () => {
@@ -318,12 +318,20 @@ export function useAgentConversationSocket(
 }
 
 /** Structured message stream for a regular claude session (mobile chat).
- *  Backend: WS /api/sessions/{sid}/messages (JSONL tail → same event shape). */
+ *  Backend: WS /api/sessions/{sid}/messages (JSONL tail → same event shape).
+ *
+ *  `subagentId` streams one of that session's subagents instead — same socket,
+ *  same event shape, different file. The query key is `subagent` and not
+ *  `agent` because `agent` already means "which CLI" on the backend, where
+ *  naming it that shadowed a local and resolved every request to a file called
+ *  `agent-claude.jsonl`. */
 export function useSessionMessageSocket(
   sid: string,
-  opts: ChatWebSocketOptions
+  opts: ChatWebSocketOptions,
+  subagentId?: string
 ): ChatWebSocket {
-  return new ChatWebSocket(`/api/sessions/${sid}/messages`, opts);
+  const q = subagentId ? `?subagent=${encodeURIComponent(subagentId)}` : "";
+  return new ChatWebSocket(`/api/sessions/${sid}/messages${q}`, opts);
 }
 
 /**

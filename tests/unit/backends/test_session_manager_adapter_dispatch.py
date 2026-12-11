@@ -78,7 +78,11 @@ class _RecordingAdapter:
         })
         return AdapterArgvResult(
             argv=list(base_argv),  # pass through
-            session_id=kwargs.get("session_id"),
+            # Mirroring `resume_from` into `session_id` is the adapter
+            # contract, not a convenience: it is how a resumed row gets its
+            # external id before the process has produced anything. Both real
+            # adapters do it; a fake that didn't made the row look unbound.
+            session_id=kwargs.get("session_id") or kwargs.get("resume_from"),
             prompt_appended=False,
         )
 
@@ -137,6 +141,7 @@ async def stubbed_pty(monkeypatch):
 
     def _spawn(argv, cwd, env):
         fake.last_argv = list(argv)
+        fake.last_env = dict(env)
         return fake
 
     monkeypatch.setattr(
@@ -176,6 +181,57 @@ async def test_registry_wired_pre_spawn_and_build_argv_called(
     call = adapter.build_argv_calls[0]
     assert call["cwd"] == "/tmp"
     assert call["session_id"] == adapter._session_id_to_return
+
+
+async def test_codex_new_session_uses_adapter_model_default_but_resume_does_not(
+    sm_fixture, stubbed_pty, monkeypatch,
+):
+    adapter = _RecordingAdapter("codex")
+    monkeypatch.setattr(adapter, "default_argv", lambda: "codex --model gpt-6.1-sol")
+    manager = SessionManager(
+        sessionmaker=sm_fixture,
+        event_stream=MagicMock(),
+        adapter_registry=AdapterRegistry([adapter]),
+        claude_argv=["bash"],
+    )
+    monkeypatch.setattr(SessionManager, "_reader_loop", AsyncMock())
+
+    await manager.create_session(cwd="/tmp", agent="codex")
+    assert adapter.build_argv_calls[-1]["base_argv"] == ["codex", "--model", "gpt-6.1-sol"]
+
+    await manager.create_session(cwd="/tmp", agent="codex", resume_from="existing-thread")
+    assert adapter.build_argv_calls[-1]["base_argv"] == ["codex"]
+
+
+async def test_external_resume_uses_its_own_default_command(
+    sm_fixture, stubbed_pty, monkeypatch,
+):
+    adapter = _RecordingAdapter("opencode", frozenset({Capability.RESUME_SESSION}))
+    manager = SessionManager(
+        sessionmaker=sm_fixture,
+        event_stream=MagicMock(),
+        adapter_registry=AdapterRegistry([adapter]),
+        claude_argv=["bash", "-i"],
+    )
+    monkeypatch.setattr(SessionManager, "_reader_loop", AsyncMock())
+    row = await manager.create_session(cwd="/tmp", agent="opencode", resume_from="ses_original")
+    assert stubbed_pty.last_argv == ["opencode"]
+    assert row.external_session_id == "ses_original"
+    assert adapter.build_argv_calls[-1]["resume_from"] == "ses_original"
+
+
+async def test_adapter_environment_reaches_actual_pty(sm_fixture, stubbed_pty, monkeypatch):
+    adapter = _RecordingAdapter("cursor-agent", frozenset({Capability.RESUME_SESSION}))
+    monkeypatch.setattr(adapter, "build_argv", lambda **kwargs: AdapterArgvResult(
+        argv=["cursor-agent"], session_id="native-id",
+        env={"CSM_CURSOR_EVENTS_FILE": "/isolated/events.jsonl"},
+    ))
+    manager = SessionManager(sessionmaker=sm_fixture, event_stream=MagicMock(),
+                             adapter_registry=AdapterRegistry([adapter]))
+    monkeypatch.setattr(SessionManager, "_reader_loop", AsyncMock())
+    await manager.create_session(cwd="/tmp", agent="cursor-agent", env={"EXISTING": "kept"})
+    assert stubbed_pty.last_env["CSM_CURSOR_EVENTS_FILE"] == "/isolated/events.jsonl"
+    assert stubbed_pty.last_env["EXISTING"] == "kept"
 
 
 async def test_external_session_id_persisted_from_adapter(
@@ -253,6 +309,128 @@ async def test_codex_external_session_id_populated_via_post_spawn_bind(
     assert refreshed.external_session_id == "post-bound-id"
     assert refreshed.rollout_path == "/tmp/fake/rollout-abc.jsonl"
     assert codex_adapter.prepare_bind_calls == [row.id]
+
+
+async def test_post_spawn_bind_refuses_a_transcript_another_row_owns(
+    sm_fixture, stubbed_pty, monkeypatch,
+):
+    """A discovered id that already belongs to somebody is not ours.
+
+    `ux_session_external_sid_active` only refuses a second claim while the
+    first holder is LIVE, and the holder in the real failure was ORPHANED —
+    the backend had restarted, its rows went orphaned, and the codex
+    processes kept running and kept appending. The new row then adopted the
+    old one's transcript and opened full of its conversation.
+    """
+    import asyncio as _asyncio
+
+    from csm.models import Session
+    from csm.models.session import SessionStatus, SessionType
+
+    async with sm_fixture() as db:
+        db.add(Session(
+            id="owner-row",
+            type=SessionType.INTERACTIVE,
+            cwd="/tmp",
+            status=SessionStatus.ORPHANED,   # NOT covered by the partial index
+            agent="codex",
+            external_session_id="post-bound-id",
+        ))
+        await db.commit()
+
+    codex_adapter = _RecordingAdapter(
+        "codex", capabilities=frozenset({Capability.POST_SPAWN_BIND}),
+    )
+    manager = SessionManager(
+        sessionmaker=sm_fixture,
+        event_stream=MagicMock(),
+        adapter_registry=AdapterRegistry([codex_adapter]),
+        claude_argv=["bash"],
+    )
+    monkeypatch.setattr(SessionManager, "_reader_loop", AsyncMock())
+    row = await manager.create_session(cwd="/tmp", agent="codex", argv=["bash"])
+    await _asyncio.sleep(0.1)
+
+    refreshed = await manager.get_session(row.id)
+    assert refreshed is not None
+    assert refreshed.external_session_id is None
+    # The artifact goes with it: a path discovered alongside a stolen id
+    # describes the same stolen session.
+    assert refreshed.rollout_path is None
+
+
+async def test_post_spawn_bind_refuses_a_thread_the_row_did_not_resume(
+    sm_fixture, stubbed_pty, monkeypatch,
+):
+    """Resume pins the thread up front; a discovery that disagrees is wrong.
+
+    One row in the local corpus carries an `external_session_id` and a
+    `rollout_path` belonging to two different codex threads — written by two
+    paths that each thought the other field was fine.
+    """
+    import asyncio as _asyncio
+
+    codex_adapter = _RecordingAdapter(
+        "codex", capabilities=frozenset({Capability.POST_SPAWN_BIND}),
+    )
+    manager = SessionManager(
+        sessionmaker=sm_fixture,
+        event_stream=MagicMock(),
+        adapter_registry=AdapterRegistry([codex_adapter]),
+        claude_argv=["bash"],
+    )
+    monkeypatch.setattr(SessionManager, "_reader_loop", AsyncMock())
+    row = await manager.create_session(
+        cwd="/tmp", agent="codex", argv=["bash"], resume_from="the-thread-i-asked-for",
+    )
+    await _asyncio.sleep(0.1)
+
+    refreshed = await manager.get_session(row.id)
+    assert refreshed is not None
+    assert refreshed.external_session_id == "the-thread-i-asked-for"
+    assert refreshed.rollout_path is None  # the adapter named a different thread
+
+
+async def test_prepare_bind_is_told_which_thread_a_resume_reopens(
+    sm_fixture, stubbed_pty, monkeypatch,
+):
+    """The baseline needs the resumed id: codex reopens the ORIGINAL rollout,
+    so "a file that already existed" is only acceptable for that one thread."""
+    seen: list[tuple[str, str | None]] = []
+
+    class _Recording(_RecordingAdapter):
+        def prepare_post_spawn_bind(self, session_row_id, expect_external_id=None):
+            seen.append((session_row_id, expect_external_id))
+
+    codex_adapter = _Recording(
+        "codex", capabilities=frozenset({Capability.POST_SPAWN_BIND}),
+    )
+    manager = SessionManager(
+        sessionmaker=sm_fixture,
+        event_stream=MagicMock(),
+        adapter_registry=AdapterRegistry([codex_adapter]),
+        claude_argv=["bash"],
+    )
+    monkeypatch.setattr(SessionManager, "_reader_loop", AsyncMock())
+    await manager.create_session(cwd="/tmp", agent="codex", argv=["bash"])
+    await manager.create_session(
+        cwd="/tmp", agent="codex", argv=["bash"], resume_from="reopen-me",
+    )
+
+    assert [s[1] for s in seen] == [None, "reopen-me"]
+
+
+async def test_adapter_receives_managed_row_identity(sm_fixture, stubbed_pty, monkeypatch):
+    class Recording(_RecordingAdapter):
+        def build_argv(self, base_argv, cwd, *, managed_session_id=None, **kwargs):
+            return super().build_argv(base_argv, cwd, managed_session_id=managed_session_id, **kwargs)
+
+    adapter = Recording('codex', capabilities=frozenset())
+    manager = SessionManager(sessionmaker=sm_fixture, event_stream=MagicMock(),
+                             adapter_registry=AdapterRegistry([adapter]), claude_argv=['bash'])
+    monkeypatch.setattr(SessionManager, '_reader_loop', AsyncMock())
+    row = await manager.create_session(cwd='/tmp', agent='codex', argv=['bash'])
+    assert adapter.build_argv_calls[0]['managed_session_id'] == row.id
 
 
 async def test_post_spawn_bind_scheduled_for_capable_adapter(

@@ -14,10 +14,16 @@ import { renderMarkdown } from './markdown'
 import {
   installOssLinks,
   isOssConfigured,
+  isOssHttpUrl,
   OSS_REDIRECT_PATH,
   opensInNewTab,
+  ossHttpHref,
+  ossOpenUrl,
+  ossReaderUrl,
   ossRedirectUrl,
+  setOssBaseUrl,
   setOssConfigured,
+  setOssReaderHealthy,
 } from './ossLink'
 
 // The gate ships CLOSED (see ossLink.ts). Every assertion below about links
@@ -179,6 +185,120 @@ describe('through the real renderMarkdown (DOMPurify included)', () => {
     const html = renderMarkdown('[x](javascript:alert(1))')
     expect(html).not.toContain('<a')
     expect(html).not.toContain('href=')
+  })
+})
+
+describe('OSS reader routing (OSS 查看)', () => {
+  // The desktop twin of the phone's toggle: while the managed reader is
+  // healthy, s3:// hrefs point at its same-origin inline viewer; any other
+  // state keeps the pre-reader behaviour. The reader gate defaults CLOSED
+  // for the same reason `ossConfigured` does — never point at a reader that
+  // is not answering.
+  afterEach(() => setOssReaderHealthy(false))
+
+  it('stays on the 302 redirect while the reader is not healthy (shipped default)', () => {
+    expect(ossOpenUrl('s3://b/k.html')).toBe(ossRedirectUrl('s3://b/k.html'))
+  })
+
+  it('routes to the inline viewer while the reader is healthy', () => {
+    setOssReaderHealthy(true)
+    expect(ossOpenUrl('s3://b/k.html')).toBe(
+      '/api/oss-reader/proxy/open?uri=s3%3A%2F%2Fb%2Fk.html',
+    )
+  })
+
+  it('renders reader hrefs in markdown when healthy', () => {
+    setOssReaderHealthy(true)
+    const html = render(`报告在 ${REAL} 里`)
+    expect(html).toContain(`href="${ossReaderUrl(REAL)}"`)
+    expect(html, 'still displays the URI, not the plumbing').toContain(`>${REAL}</a>`)
+  })
+
+  it('does NOT linkify with NO OSS host even while the reader is healthy', () => {
+    // The viewer's content endpoint reuses csm.api.oss_preview, which
+    // refuses to serve without settings.oss_base_url — a healthy reader
+    // would render a shell whose iframe errors. The linkify gate stays
+    // `ossConfigured`; the reader only switches the href target.
+    setOssConfigured(false)
+    setOssReaderHealthy(true)
+    const html = render(`报告在 ${REAL} 里`)
+    expect(html).not.toContain('<a ')
+  })
+
+  it('opens reader hrefs in a new tab too', () => {
+    setOssReaderHealthy(true)
+    expect(opensInNewTab(ossReaderUrl('s3://b/k'))).toBe(true)
+    expect(render(REAL)).toContain('target="_blank"')
+  })
+
+  it('falls back to the redirect the moment the reader stops being healthy', () => {
+    setOssReaderHealthy(true)
+    setOssReaderHealthy(false)
+    expect(render(REAL)).toContain(`href="${ossRedirectUrl(REAL)}"`)
+  })
+})
+
+describe('OSS http(s) URL routing (OSS 查看)', () => {
+  // The「OSS 查看」contract: switch on ⇒ EVERY OSS spelling opens through the
+  // proxy — `s3://…` AND `https://oss-host/bucket/key`. The host comes from
+  // `/api/version` (`setOssBaseUrl`); without it nothing matches and OSS
+  // links keep their direct href.
+  const BASE = 'https://oss.example.com'
+  const OSS_URL = `${BASE}/ll3-data/nori/report.html`
+  const OTHER_URL = 'https://github.com/coder/project'
+
+  afterEach(() => {
+    setOssReaderHealthy(false)
+    setOssBaseUrl('')
+  })
+
+  it('isOssHttpUrl matches only URLs under the configured base', () => {
+    setOssBaseUrl(BASE)
+    expect(isOssHttpUrl(OSS_URL)).toBe(true)
+    expect(isOssHttpUrl(`${BASE}/`)).toBe(true)
+    expect(isOssHttpUrl(OTHER_URL)).toBe(false)
+    expect(isOssHttpUrl(`https://oss.example.com.evil.com/x`)).toBe(false)
+    expect(isOssHttpUrl('s3://b/k')).toBe(false)
+  })
+
+  it('ignores everything while no base URL is known', () => {
+    expect(isOssHttpUrl(OSS_URL)).toBe(false)
+  })
+
+  it('ossHttpHref routes through the reader only while it is healthy', () => {
+    setOssBaseUrl(BASE)
+    expect(ossHttpHref(OSS_URL)).toBe(OSS_URL)
+    setOssReaderHealthy(true)
+    expect(ossHttpHref(OSS_URL)).toBe(ossReaderUrl(OSS_URL))
+    expect(ossHttpHref(OTHER_URL), 'non-OSS links are never touched').toBe(OTHER_URL)
+  })
+
+  it('rewrites a bare OSS URL in rendered markdown when the reader is on', () => {
+    setOssBaseUrl(BASE)
+    setOssReaderHealthy(true)
+    const html = render(`报告在 ${OSS_URL} 里`)
+    expect(html).toContain(`href="${ossReaderUrl(OSS_URL)}"`)
+    expect(html, 'still displays the original URL').toContain(`>${OSS_URL}</a>`)
+  })
+
+  it('rewrites an explicit [label](oss-url) link too', () => {
+    setOssBaseUrl(BASE)
+    setOssReaderHealthy(true)
+    const html = render(`[report](${OSS_URL})`)
+    expect(html).toContain(`href="${ossReaderUrl(OSS_URL)}"`)
+  })
+
+  it('keeps OSS URLs direct while the reader is off (pre-reader behaviour)', () => {
+    setOssBaseUrl(BASE)
+    const html = render(`报告在 ${OSS_URL} 里`)
+    expect(html).toContain(`href="${OSS_URL}"`)
+  })
+
+  it('leaves non-OSS http links alone even with the reader on', () => {
+    setOssBaseUrl(BASE)
+    setOssReaderHealthy(true)
+    const html = render(`repo: ${OTHER_URL}`)
+    expect(html).toContain(`href="${OTHER_URL}"`)
   })
 })
 

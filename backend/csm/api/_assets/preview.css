@@ -1,63 +1,135 @@
+  /* ==== PALETTE ====
+     Two palettes, both warm, neither invented here.
+
+     The default mirrors the DESKTOP console (`frontend/src/style.css`):
+     `--canvas #F7F6F3` / `--ink #2F3437` / indigo accent. The shell used to
+     be cool slate + `#2563eb` blue, which matched neither console — opening
+     a file from a warm-paper page dropped you onto a cold white document.
+
+     `html.embed` swaps in the MOBILE app's terracotta warm-beige tokens
+     (`mobile/frontend/src/styles/global.css`) so a preview framed by the
+     phone app reads as part of that app rather than a website inside it.
+     Only the ~20 colour tokens differ; every rule below is written against
+     the token names, so nothing else in this file cares which is live. */
   :root {
-    --bg:            #ffffff;
-    --bg-subtle:     #f8fafc;
-    --bg-elevated:   #ffffff;
-    --bg-inset:      #f1f5f9;
-    --text:          #0f172a;
-    --text-muted:    #475569;
-    --text-subtle:   #94a3b8;
-    --border:        #e2e8f0;
-    --border-strong: #cbd5e1;
-    --accent:            #2563eb;
-    --accent-hover:      #1d4ed8;
-    --accent-subtle:     #eff6ff;
-    --accent-selection:  rgba(37, 99, 235, 0.18);
-    --success:  #16a34a;
-    --warning:  #d97706;
-    --danger:   #dc2626;
-    --info:     #0284c7;
-    --info-subtle: #f0f9ff;
-    --linenum:  #94a3b8;
+    --bg:            #F7F6F3;
+    --bg-subtle:     #FBFAF8;
+    --bg-elevated:   #FFFFFF;
+    --bg-inset:      #EFEDE8;
+    --text:          #2F3437;
+    --text-muted:    #787774;
+    --text-subtle:   #A6A29B;
+    --border:        #EAEAEA;
+    --border-strong: #DDDCD7;
+    --accent:            #4f46e5;
+    --accent-hover:      #4338ca;
+    --accent-subtle:     #eef2ff;
+    --accent-selection:  rgba(79, 70, 229, 0.16);
+    --success:  #346538;
+    --warning:  #956400;
+    --danger:   #9F2F2D;
+    --info:     #1F6C9F;
+    --info-subtle: #E1F3FE;
+    --linenum:  #A6A29B;
     --radius-sm: 4px;
     --radius:    6px;
     --radius-lg: 10px;
-    --shadow-xs: 0 1px 2px rgba(15,23,42,0.04);
-    --shadow-sm: 0 1px 3px rgba(15,23,42,0.06), 0 1px 2px rgba(15,23,42,0.04);
-    --shadow-md: 0 4px 12px rgba(15,23,42,0.08);
-    --shadow-lg: 0 12px 32px rgba(15,23,42,0.12);
-    --header-bg-alpha: rgba(255,255,255,0.85);
-    --checker: #e5e7eb;
+    --shadow-xs: 0 1px 2px rgba(0,0,0,0.03);
+    --shadow-sm: 0 2px 8px rgba(0,0,0,0.04);
+    --shadow-md: 0 4px 12px rgba(0,0,0,0.06), 0 1px 3px rgba(0,0,0,0.04);
+    --shadow-lg: 0 12px 32px rgba(0,0,0,0.10), 0 2px 6px rgba(0,0,0,0.04);
+    --header-bg-alpha: rgba(247,246,243,0.85);
+    --checker: #EAEAEA;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg:            #0b1220;
-      --bg-subtle:     #111827;
-      --bg-elevated:   #1a2436;
-      --bg-inset:      #1e293b;
-      --text:          #e2e8f0;
-      --text-muted:    #94a3b8;
-      --text-subtle:   #64748b;
-      --border:        #1e293b;
-      --border-strong: #334155;
-      --accent:            #60a5fa;
-      --accent-hover:      #93bbfd;
-      --accent-subtle:     rgba(96, 165, 250, 0.12);
-      --accent-selection:  rgba(96, 165, 250, 0.28);
-      --success:  #4ade80;
-      --warning:  #fbbf24;
-      --danger:   #f87171;
-      --info:     #38bdf8;
-      --info-subtle: rgba(56, 189, 248, 0.10);
-      --linenum:  #475569;
-      --shadow-xs: 0 1px 2px rgba(0,0,0,0.4);
-      --shadow-sm: 0 1px 3px rgba(0,0,0,0.5), 0 1px 2px rgba(0,0,0,0.3);
-      --shadow-md: 0 4px 12px rgba(0,0,0,0.5);
-      --shadow-lg: 0 12px 32px rgba(0,0,0,0.6);
-      --header-bg-alpha: rgba(11,18,32,0.85);
-      --checker: #1e293b;
+      --bg:            #1A1A1B;
+      --bg-subtle:     #202021;
+      --bg-elevated:   #232323;
+      --bg-inset:      #2A2A2B;
+      --text:          #E5E4E0;
+      --text-muted:    #8A8780;
+      --text-subtle:   #5F5D58;
+      --border:        #2F2F30;
+      --border-strong: #3B3B3C;
+      --accent:            #818cf8;
+      --accent-hover:      #a5b4fc;
+      --accent-subtle:     #2b2d5a;
+      --accent-selection:  rgba(129, 140, 248, 0.28);
+      --success:  #92C49A;
+      --warning:  #DCBC73;
+      --danger:   #F0A09E;
+      --info:     #88C5EE;
+      --info-subtle: rgba(136, 197, 238, 0.10);
+      --linenum:  #5F5D58;
+      --shadow-xs: 0 1px 2px rgba(0,0,0,0.2);
+      --shadow-sm: 0 2px 8px rgba(0,0,0,0.4);
+      --shadow-md: 0 4px 14px rgba(0,0,0,0.42), 0 1px 3px rgba(0,0,0,0.2);
+      --shadow-lg: 0 12px 32px rgba(0,0,0,0.55), 0 2px 6px rgba(0,0,0,0.2);
+      --header-bg-alpha: rgba(26,26,27,0.85);
+      --checker: #2F2F30;
     }
   }
+  /* Framed by the mobile app — terracotta warm-beige, matching the host.
+     Surfaces map onto the host's ladder: page floor -> `--bg`, the raised
+     surface a code block sits on -> `--surface`, cards and buttons ->
+     `--surface-1`, inset chips -> `--surface-2`. Putting code on `--surface`
+     rather than `--surface-1` is not cosmetic: `--surface-1` is darker than
+     the page in light mode, which dropped tango's string green to 3.04:1
+     against it — worse than anywhere else in either console. */
+  html.embed {
+    --bg:            #faf6f1;
+    --bg-subtle:     #fdfaf6;
+    --bg-elevated:   #f4ede4;
+    --bg-inset:      #ebe2d6;
+    --text:          #2a2118;
+    --text-muted:    #6b5a4a;
+    --text-subtle:   #9b8b7c;
+    --border:        #ece2d3;
+    --border-strong: #d4c5b5;
+    --accent:            #c2683a;
+    --accent-hover:      #a8552c;
+    --accent-subtle:     #f5e1d4;
+    --accent-selection:  rgba(194, 104, 58, 0.18);
+    --success:  #4a8a5e;
+    --warning:  #d68a3a;
+    --danger:   #c84a3a;
+    --info:     #4a76b8;
+    --info-subtle: rgba(74, 118, 184, 0.10);
+    --linenum:  #9b8b7c;
+    --header-bg-alpha: rgba(250,246,241,0.85);
+    --checker: #ebe2d6;
+  }
+  @media (prefers-color-scheme: dark) {
+    html.embed {
+      --bg:            #1c1714;
+      --bg-subtle:     #25201c;
+      --bg-elevated:   #2e2823;
+      --bg-inset:      #38312b;
+      --text:          #f5ece2;
+      --text-muted:    #c4b4a4;
+      --text-subtle:   #8a7868;
+      --border:        #36302a;
+      --border-strong: #4d4339;
+      --accent:            #f0a585;
+      --accent-hover:      #ffc9b0;
+      --accent-subtle:     #5a2a14;
+      --accent-selection:  rgba(240, 165, 133, 0.28);
+      --linenum:  #8a7868;
+      --header-bg-alpha: rgba(28,23,20,0.85);
+      --checker: #38312b;
+    }
+  }
+  /* Nothing hides the header here: `embed` omits both it and the context bar
+     server-side (see `_shell`), because the host already draws the filename,
+     the parent path and a back button. Stacked, the three bars spent ~130px
+     of a ~800px viewport saying the same thing three times. */
   * { box-sizing: border-box; }
+  /* Anchor jumps from the TOC (sidebar or sheet) glide instead of teleporting
+     — on a long document a hard jump gives no sense of how far you moved. */
+  @media (prefers-reduced-motion: no-preference) {
+    html { scroll-behavior: smooth; }
+  }
   html, body {
     margin: 0; padding: 0;
     font-family: 'Inter var', 'Inter', -apple-system, BlinkMacSystemFont,
@@ -248,9 +320,23 @@
     transition: color 120ms, background 120ms;
   }
   .pyghi .lineno:hover { color: var(--accent); }
-  /* Wrap toggle */
+  /* Wrap toggle.
+     Wrapping and inline line numbers are mutually exclusive: under
+     `pre-wrap` the continuation of a wrapped line starts at column 0,
+     underneath the gutter, so number N stops lining up with line N and the
+     indentation that makes Python readable is gone. Wrap mode drops the
+     numbers and gives the text the full width; toggle it back off to get
+     them (and the original alignment) back.
+     `overflow-wrap: anywhere` rather than `word-break: break-all`: break
+     only what genuinely does not fit — a long URL or base64 blob — instead
+     of chopping every identifier at the margin. */
   .code-scroll.wrap { overflow-x: hidden; }
-  .code-scroll.wrap .pyghi pre { white-space: pre-wrap; word-break: break-all; }
+  .code-scroll.wrap .pyghi pre {
+    white-space: pre-wrap;
+    word-break: normal;
+    overflow-wrap: anywhere;
+  }
+  .code-scroll.wrap .pyghi .lineno { display: none; }
   /* ==== MARKDOWN ==== */
   .tabs {
     display: flex;
@@ -301,6 +387,11 @@
   .md-body h3 { font-size: 17px; font-weight: 600; margin-top: 24px; }
   .md-body h4 { font-size: 15px; font-weight: 600; color: var(--text-muted); margin-top: 20px; }
   .md-body h1 + h2 { margin-top: 20px; }
+  /* Jumping from the TOC must not park the heading under the sticky header.
+     Embedded there is no header, so the offset is just breathing room. */
+  .md-body h1, .md-body h2, .md-body h3, .md-body h4 { scroll-margin-top: 76px; }
+  .embed .md-body h1, .embed .md-body h2,
+  .embed .md-body h3, .embed .md-body h4 { scroll-margin-top: 14px; }
   .md-body p { margin: 14px 0; }
   .md-body a { color: var(--accent); }
   .md-body a:hover { text-decoration: underline; }
@@ -393,6 +484,98 @@
     display: inline-flex; align-items: center; gap: 6px;
   }
   .md-toc .back-top a:hover { color: var(--accent); background: transparent; }
+  /* ==== TOC ON A NARROW SCREEN ====
+     The 260px sidebar is dropped below 900px because it does not fit.
+     Dropping it outright left the 20% of previews that are Markdown with no
+     navigation at all — a several-hundred-line document became one long
+     scroll with no way to see its shape. Same links, same scroll-spy,
+     relocated by preview.js into a sheet behind a floating button whenever
+     the sidebar is off screen and there are at least two headings. */
+  .toc-fab {
+    position: fixed;
+    right: 16px;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    z-index: 40;
+    width: 48px; height: 48px;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text);
+    box-shadow: var(--shadow-md);
+    /* JS turns this on; a FAB with no sheet behind it would be a dead end. */
+    display: none;
+    align-items: center; justify-content: center;
+    cursor: pointer;
+  }
+  .toc-fab.visible { display: inline-flex; }
+  .toc-fab svg { width: 20px; height: 20px; }
+  .toc-fab:active { background: var(--bg-inset); }
+  .toc-backdrop {
+    position: fixed; inset: 0;
+    z-index: 41;
+    background: rgba(0,0,0,0.35);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms;
+  }
+  .toc-backdrop.open { opacity: 1; pointer-events: auto; }
+  .toc-sheet {
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    z-index: 42;
+    max-height: 70vh;
+    display: flex; flex-direction: column;
+    background: var(--bg-elevated);
+    border-top: 1px solid var(--border);
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    box-shadow: var(--shadow-lg);
+    transform: translateY(101%);
+    transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .toc-sheet.open { transform: translateY(0); }
+  .toc-sheet-head {
+    flex: none;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .toc-sheet-head strong { font-size: 14px; font-weight: 600; }
+  .toc-sheet-close {
+    border: 0; background: transparent; color: var(--text-muted);
+    font-size: 13px; padding: 8px 10px; cursor: pointer;
+    font-family: inherit;
+  }
+  .toc-sheet-list {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding: 6px 0 10px;
+  }
+  .toc-sheet-list ul { list-style: none; padding: 0; margin: 0; }
+  .toc-sheet-list li { margin: 0; }
+  .toc-sheet-list a {
+    display: block;
+    padding: 11px 16px;
+    color: var(--text-muted);
+    text-decoration: none;
+    border-left: 3px solid transparent;
+  }
+  .toc-sheet-list li.h3 a { padding-left: 32px; }
+  .toc-sheet-list li.h4 a { padding-left: 46px; }
+  .toc-sheet-list a.active {
+    color: var(--accent);
+    border-left-color: var(--accent);
+    background: var(--accent-subtle);
+    font-weight: 600;
+  }
+  .toc-sheet .back-top {
+    margin: 4px 0 0;
+    padding-top: 4px;
+    border-top: 1px solid var(--border);
+  }
+  .toc-sheet .back-top a { padding-left: 16px; color: var(--text-subtle); }
   /* ==== IMAGE ==== */
   .image-frame {
     padding: 32px;
@@ -552,6 +735,39 @@
     text-decoration: none;
   }
   .csm-ctx-btn svg { width: 12px; height: 12px; }
+  /* ==== TOUCH ====
+     Keyed on the POINTER, not the viewport. A narrow desktop window still
+     has a mouse and a keyboard: its 26px buttons are aimable and its `c` /
+     `d` / `w` shortcuts work, so growing everything to 44px there would be
+     wrong. Every rule below exists because a finger cannot hover, cannot
+     aim to 26px, and has no keyboard behind it. */
+  @media (pointer: coarse) {
+    .btn { height: 42px; padding: 0 14px; }
+    .icon-btn {
+      height: 40px;
+      min-width: 44px;
+      justify-content: center;
+      font-size: 13px;
+    }
+    .tab-btn { padding: 13px 18px; font-size: 14px; }
+    .md-toc a { padding: 11px 14px; }
+    .csm-ctx-back, .csm-ctx-btn { padding: 9px 12px; }
+    /* Tapping a line number still copies its link; only the pointer hint
+       goes, since there is no pointer to show it to. */
+    .pyghi .lineno { cursor: default; }
+    /* Anything anchored to the bottom has to clear the home indicator.
+       Restated in the narrow block below, whose `padding` shorthand would
+       otherwise overwrite this longhand. */
+    .body { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
+    .toast {
+      left: 50%;
+      right: auto;
+      bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+      max-width: calc(100vw - 32px);
+      transform: translate(-50%, 20px);
+    }
+    .toast.visible { transform: translate(-50%, 0); }
+  }
   @media (max-width: 640px) {
     .header {
       min-height: 52px;
@@ -564,20 +780,39 @@
     .header .meta-group { display: none; }
     .header .actions { gap: 4px; }
     .header .actions .btn {
-      width: 32px;
-      height: 32px;
+      width: 40px;
+      height: 40px;
       padding: 0;
       gap: 0;
       justify-content: center;
       overflow: hidden;
       font-size: 0;
     }
-    .header .actions .btn svg { width: 15px; height: 15px; }
-    .body { padding: 12px 8px 20px; }
+    .header .actions .btn svg { width: 16px; height: 16px; }
+    /* 8px of side padding was set for a narrow desktop window; on a phone
+       it puts prose flush against the bezel. */
+    .body { padding: 12px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
     .code-toolbar { padding: 7px 9px; }
     .state-card { margin: 24px auto; padding: 32px 18px; }
     .csm-ctx-bar { padding: 6px 12px; gap: 6px; font-size: 11px; }
     .csm-ctx-title { max-width: 140px; }
+    /* Code: the gutter and the type size decide how much of a line you can
+       see at all. At the shipped 15px + 3.5em gutter a 390px screen shows
+       ~33 columns of a line that is typically 80-100 — three screens of
+       horizontal scrolling per line. 13px + 2.5em gets it to ~44 without
+       the text becoming small. */
+    .pyghi pre { font-size: 13px; line-height: 1.55; }
+    .pyghi .lineno { width: 2.5em; padding-right: 8px; margin-right: 10px; }
+    .md-body { font-size: 15.5px; line-height: 1.7; }
+    .md-body h1 { font-size: 24px; margin-top: 28px; }
+    .md-body h2 { font-size: 19px; margin-top: 24px; }
+    .md-body h3 { font-size: 16px; margin-top: 20px; }
+    .md-body ul, .md-body ol { padding-left: 22px; }
+    /* Bleed fenced blocks into the body padding — a code sample needs the
+       columns more than the page needs a consistent left edge. */
+    .md-body pre { padding: 12px; margin: 14px -8px; }
+    .md-body pre code { font-size: 12.5px; }
+    .image-frame { padding: 10px; }
   }
   /* ==== PRINT ==== */
   @media print {
@@ -589,3 +824,21 @@
     a { color: black; text-decoration: underline; }
     a[href]:after { content: " (" attr(href) ")"; font-size: 10pt; }
   }
+
+/* Immersive mode — see the `set-chrome` handler in preview.js. Everything
+   that is not the document itself goes, whichever branch drew it: the shell
+   header (already absent when embedded, present when this page is framed by
+   the desktop HTML branch), the session context bar, the HTML tool bar and
+   the PDF toolbar. */
+html.no-chrome .header,
+html.no-chrome .csm-ctx-bar,
+html.no-chrome .html-tools,
+html.no-chrome .pdf-tools {
+  display: none;
+}
+/* The scroll containers size themselves against the header; with it gone the
+   anchor offset would leave a gap at the top of every jump. */
+html.no-chrome .code-scroll,
+html.no-chrome .md-body {
+  scroll-margin-top: 8px;
+}

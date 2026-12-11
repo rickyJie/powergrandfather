@@ -7,6 +7,7 @@ import logging
 import os
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -34,8 +35,16 @@ from csm.modules.agent.jsonl_fast_tail import (
     conversation_jsonl_path,
     get_history,
 )
+from csm.modules.agent.subagent_progress import (
+    SubagentProgressPoller,
+    subagent_transcript,
+    subagents_dir,
+)
 from csm.modules.session_manager.launcher import LauncherError
 from csm.modules.session_manager.manager import ClaudeSessionIdConflict, SessionManager
+from csm.runtime.acp_client import AcpProcessExited, AcpProtocolError, AcpRemoteError
+from csm.runtime.contracts import ControlKind, SessionFeature
+from csm.runtime.store import IdempotencyConflict, RuntimeIdentityError, StaleInteraction
 
 log = logging.getLogger(__name__)
 
@@ -297,10 +306,63 @@ class CreateSessionBody(BaseModel):
     # `backend` is accepted as a deprecated alias for one release.
     agent: str | None = None
     backend: str | None = None  # deprecated alias for `agent`
+    profile_id: str | None = None
+    # Return the durable STARTING row before ACP session/new finishes so the
+    # client can answer a permission request raised during bootstrap.
+    start_async: bool = False
     # Catalogue launcher id (e.g. "stepcode") that wraps the agent's own
     # command. Orthogonal to `agent`: the wrapped agent keeps every
     # capability, so the row stays fully chattable / resumable.
     launcher: str | None = None
+    # Opt-in to Claude Code's background mode (`/background`, Ctrl+B). Off by
+    # default — see Session.allow_background for why.
+    allow_background: bool = False
+
+
+def _resumable(
+    row: Any,
+    agent: str,
+    runtime: dict[str, Any] | None,
+    *,
+    jsonl_present: bool,
+    rollout_path: str | None,
+) -> bool:
+    """Can `POST /api/sessions/{sid}/resume` actually restore this row?
+
+    This is a PREDICTION, not the check — the endpoint below still decides and
+    can still refuse (a missing cwd, a superseded chain). Its job is to stop
+    the UI offering a button that is guaranteed to 422, and it must stay in
+    step with the endpoint's rules. Kept next to `_serialize` rather than in a
+    client so the two cannot drift.
+
+    Adapter-agnostic on purpose: `RESUME_SESSION` is a declared capability, and
+    a name list here is the same bug the capability set was introduced to kill.
+    """
+    if getattr(row, "superseded_by", None):
+        # Resuming this row would fork the chain twice; the endpoint answers
+        # 409 and points at the live tail instead.
+        return False
+    if runtime is not None and runtime.get("control") == ControlKind.ACP.value:
+        # An ACP row resumes by reopening its conversation, which requires the
+        # profile to have kept the `resume` feature after the handshake.
+        return bool(row.external_session_id) and "resume" in (runtime.get("features") or [])
+    if agent == "claude":
+        return bool(row.external_session_id) and jsonl_present
+    if agent == "codex":
+        return bool(row.external_session_id or rollout_path)
+    # Every other catalogued CLI restores its own session by native id.
+    try:
+        from csm.backends.catalogue import load_catalogue
+
+        spec = next((s for s in load_catalogue() if s.id == agent), None)
+    except Exception:
+        spec = None
+    if spec is None:
+        return False
+    return any(
+        SessionFeature.RESUME.value in {f.value for f in profile.features}
+        for profile in spec.profiles
+    ) and bool(row.external_session_id)
 
 
 def _serialize(row, *, check_jsonl: bool = True) -> dict[str, Any]:
@@ -310,6 +372,25 @@ def _serialize(row, *, check_jsonl: bool = True) -> dict[str, Any]:
     # `rollout_path`.
     agent = row.agent if hasattr(row, "agent") else "claude"
     rollout_path = row.rollout_path if hasattr(row, "rollout_path") else None
+    binding = getattr(row, "runtime_binding", None)
+    runtime = None
+    if binding is not None:
+        runtime = {
+            "binding_id": binding.id,
+            "conversation_id": binding.conversation_id,
+            "runtime_epoch": binding.runtime_epoch,
+            "profile_id": binding.profile_id,
+            "profile_schema_version": binding.profile_schema_version,
+            "control": binding.control_kind,
+            "events": binding.event_kind,
+            "protocol_version": binding.protocol_version,
+            "features": list(binding.feature_snapshot or []),
+        }
+    jsonl_present = (
+        _jsonl_present(row.cwd, row.external_session_id)
+        if agent == "claude" and check_jsonl
+        else False
+    )
     return {
         "id": row.id,
         "title": row.title,
@@ -323,7 +404,11 @@ def _serialize(row, *, check_jsonl: bool = True) -> dict[str, Any]:
         "exit_code": row.exit_code,
         "external_session_id": row.external_session_id,
         "agent": agent,
+        # History viewing is independent of the immutable PTY/ACP profile.
+        "native_history": (agent == "opencode" and bool(row.external_session_id)
+                           and (binding is None or binding.control_kind == "pty")),
         "launcher": getattr(row, "launcher", None),
+        "allow_background": bool(getattr(row, "allow_background", False)),
         "rollout_path": rollout_path,
         # Deprecated aliases (one-release compat window). New consumers should
         # use `external_session_id` (adapter-neutral) and `agent` / `rollout_path`.
@@ -338,11 +423,15 @@ def _serialize(row, *, check_jsonl: bool = True) -> dict[str, Any]:
         # name is the contract — it means "claude's JSONL convention", not
         # "has a transcript". Codex bears a transcript and is False here too.
         # Any other agent is False, which is already the right answer.
-        "jsonl_present": (
-            _jsonl_present(row.cwd, row.external_session_id)
-            if agent == "claude" and check_jsonl
-            else False
-        ),
+        "jsonl_present": jsonl_present,
+        # Whether Resume is offered for this row, decided HERE so the two
+        # clients never maintain their own agent allow-list. Both used to:
+        # a hardcoded ["opencode","cursor-agent","pi"] in Sessions.vue,
+        # SessionTreeNode.vue and the resume endpoint, which is why a new
+        # adapter needed three edits before its Resume button worked.
+        # Keyed on the adapter's declared capability, not its name.
+        "resumable": _resumable(row, agent, runtime, jsonl_present=jsonl_present,
+                                rollout_path=rollout_path),
         "associated_run_id": row.associated_run_id,
         "tags": row.tags or [],
         "last_activity_ts": iso_utc(row.last_activity_ts),
@@ -354,6 +443,9 @@ def _serialize(row, *, check_jsonl: bool = True) -> dict[str, Any]:
         "manual_unread": bool(row.manual_unread),
         "highlighted": bool(getattr(row, "highlighted", False)),
         "archived_at": iso_utc(getattr(row, "archived_at", None)),
+        # Additive vNext contract. Legacy rows/mocks without a binding return
+        # null and retain every pre-existing top-level field unchanged.
+        "runtime": runtime,
     }
 
 
@@ -384,7 +476,7 @@ async def _serialize_list_rows(rows: list[Any]) -> list[dict[str, Any]]:
 
 
 @router.post("")
-async def create_session(body: CreateSessionBody, request: Request):
+async def create_session(body: CreateSessionBody, request: Request, response: Response):
     # C2 (slot 2): argv[0] LAN-RCE guard. POST /api/sessions accepts an
     # `argv` list that is handed straight to PtyProcess.spawn — combined
     # with an explicitly configured 0.0.0.0 bind, any LAN peer could otherwise spawn
@@ -413,7 +505,44 @@ async def create_session(body: CreateSessionBody, request: Request):
                 f"Remove the override or set {flag}=1."
             ),
         )
-    if body.argv is not None and len(body.argv) > 0:
+    runtime_profile = None
+    from csm.backends.catalogue import build_spawn_argv, load_catalogue, resolve_binary
+    spawn_argv = body.argv
+    spec = next((entry for entry in load_catalogue()
+                 if entry.id == effective_agent and entry.kind == "external"), None)
+    if spec is not None:
+        if body.profile_id:
+            selected = next((profile for profile in spec.profiles
+                             if profile.id == body.profile_id), None)
+        else:
+            selected = next((profile for profile in spec.profiles
+                             if profile.recommended), None)
+        if body.profile_id and selected is None:
+            raise HTTPException(status_code=400, detail="unknown runtime profile")
+        if selected is not None:
+            binary = resolve_binary(spec)
+            if binary is None:
+                raise HTTPException(status_code=410, detail=f"{effective_agent} CLI is not installed")
+            runtime_profile = replace(
+                selected, command=tuple(part.replace("{bin}", binary)
+                                        for part in selected.command)
+            )
+            if runtime_profile.control is ControlKind.ACP:
+                legacy_default_argv = build_spawn_argv(spec, binary)
+                if (body.argv and body.argv != legacy_default_argv) or body.launcher or body.allow_background:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="ACP profile accepts only the catalogue default argv, without launcher or background mode",
+                    )
+                # Older desktop clients always echo the selected adapter's
+                # default PTY argv. It is metadata, not a request to bypass
+                # the recommended structured profile.
+                spawn_argv = None
+            else:
+                spawn_argv = body.argv or list(runtime_profile.command)
+    elif body.profile_id:
+        raise HTTPException(status_code=400, detail="agent has no runtime profiles")
+    if body.argv is not None and len(body.argv) > 0 and spawn_argv is not None:
         # argv[0] allowlist depends on adapter so codex sessions aren't
         # rejected as "not claude".
         expected = _expected_argv0(request.app, effective_agent)
@@ -432,18 +561,54 @@ async def create_session(body: CreateSessionBody, request: Request):
             status_code=400,
             detail="cwd does not exist or is not a directory",
         )
+    if body.start_async and (
+        runtime_profile is None or runtime_profile.control is not ControlKind.ACP
+    ):
+        raise HTTPException(status_code=422, detail="start_async requires an ACP profile")
     mgr = _mgr(request)
     try:
-        row = await mgr.create_session(
+        create_args = dict(
             cwd=body.cwd,
             type=body.type,
             title=body.title,
             initial_prompt=body.initial_prompt,
             run_id=body.run_id,
-            argv=body.argv,
+            argv=spawn_argv,
             agent=effective_agent,
             launcher=body.launcher,
+            allow_background=body.allow_background,
+            runtime_profile=runtime_profile,
         )
+        if body.start_async:
+            ready: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+            def announce_placeholder(sid: str) -> None:
+                if not ready.done():
+                    ready.set_result(sid)
+
+            task = asyncio.create_task(mgr.create_session(
+                **create_args, on_acp_placeholder=announce_placeholder,
+            ))
+            done, _ = await asyncio.wait({ready, task}, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                row = task.result()
+            else:
+                sid = ready.result()
+                row = await mgr.get_session(sid)
+                assert row is not None
+
+                def observe_startup(finished: asyncio.Task) -> None:
+                    try:
+                        finished.result()
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        log.exception("asynchronous ACP startup failed sid=%s", sid)
+
+                task.add_done_callback(observe_startup)
+                response.status_code = 202
+        else:
+            row = await mgr.create_session(**create_args)
     except LauncherError as e:
         # Unknown / uninstalled / wrong-agent launcher. 400 rather than a
         # silent unwrapped spawn: the whole point of choosing one is which
@@ -454,6 +619,18 @@ async def create_session(body: CreateSessionBody, request: Request):
             status_code=409,
             detail=f"external_session_id {e.external_session_id} is already claimed by a live session",
         )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=410, detail=f"ACP command or cwd not found: {e}")
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=f"permission denied: {e}")
+    except (ValueError, RuntimeIdentityError) as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except AcpRemoteError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except (AcpProtocolError, AcpProcessExited) as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    except TimeoutError as e:
+        raise HTTPException(status_code=504, detail="ACP startup timed out") from e
     # Apply session_project_id if the client provided one. Done as a
     # post-create UPDATE so create_session's signature stays stable across
     # every caller (AutomationRunner, WorkflowOrchestrator etc. don't care
@@ -479,6 +656,7 @@ async def list_sessions(
     limit: int = 200,
     offset: int = 0,
     include_agents: bool = False,
+    order: str = "started_at",
 ):
     """List sessions. By default agent-typed rows (chat_agent) are hidden —
     they're private state owned by the agent subsystem and should not pollute
@@ -501,6 +679,10 @@ async def list_sessions(
             type_in=type_in,
             limit=limit,
             offset=offset,
+            # Whitelisted rather than passed through: this reaches an ORDER BY,
+            # and "the caller only ever sends one of two values" is not a
+            # property this endpoint can check for its callers.
+            order="ended_at" if order == "ended_at" else "started_at",
         ),
         mgr.count_sessions(status_in=status_in, type_in=type_in),
     )
@@ -1423,8 +1605,55 @@ async def session_output(sid: str, request: Request) -> Response:
 
 
 @router.post("/{sid}/resume")
-async def resume_session(sid: str, request: Request):
-    """Reopen an exited/crashed interactive agent conversation in a new PTY.
+async def resume_session(
+    sid: str, request: Request, response: Response, start_async: bool = False,
+    terminal: bool = False,
+):
+    """Resume an ACP session immediately or wait for a legacy/synchronous load."""
+    if terminal or not start_async:
+        return await _resume_session_impl(sid, request, terminal=terminal)
+    mgr = _mgr(request)
+    old = await mgr.get_session(sid)
+    if old is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    binding = getattr(old, "runtime_binding", None)
+    if binding is None or binding.control_kind != ControlKind.ACP.value:
+        raise HTTPException(status_code=422, detail="start_async requires an ACP session")
+    ready: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    def announce_placeholder(new_sid: str) -> None:
+        if not ready.done():
+            ready.set_result(new_sid)
+
+    task = asyncio.create_task(_resume_session_impl(
+        sid, request, on_acp_placeholder=announce_placeholder,
+    ))
+    done, _ = await asyncio.wait({ready, task}, return_when=asyncio.FIRST_COMPLETED)
+    if task in done:
+        return task.result()
+    new_sid = ready.result()
+    row = await mgr.get_session(new_sid)
+    assert row is not None
+
+    def observe_resume(finished: asyncio.Task) -> None:
+        try:
+            finished.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("asynchronous ACP resume failed sid=%s", new_sid)
+
+    task.add_done_callback(observe_resume)
+    response.status_code = 202
+    return _serialize(row)
+
+
+async def _resume_session_impl(
+    sid: str, request: Request,
+    on_acp_placeholder=None,
+    terminal: bool = False,
+):
+    """Reopen an exited/crashed interactive agent conversation.
 
     The adapter translates `external_session_id` to its native resume form
     (`claude --resume …` or `codex resume …`). Only allowed when the source
@@ -1483,7 +1712,24 @@ async def resume_session(sid: str, request: Request):
         adapter = registry.get(old.agent)
     except Exception:
         adapter = None
-    if adapter is None or Capability.RESUME_SESSION not in adapter.capabilities:
+    old_binding = getattr(old, "runtime_binding", None)
+    if terminal and (
+        old_binding is None
+        or old_binding.control_kind != ControlKind.ACP.value
+    ):
+        # "Convert this ACP conversation to a terminal" is only meaningful
+        # when there IS an ACP conversation to convert. The old name list
+        # rejected by agent; the row's own binding answers it exactly.
+        raise HTTPException(status_code=422, detail="terminal conversion requires an ACP session")
+    acp_resume = (
+        old_binding is not None
+        and old_binding.control_kind == ControlKind.ACP.value
+        and SessionFeature.RESUME.value in (old_binding.feature_snapshot or [])
+    )
+    if (old_binding is not None and old_binding.control_kind == ControlKind.ACP.value
+            and not acp_resume and not terminal):
+        raise HTTPException(status_code=422, detail="ACP session does not support session/load")
+    if (terminal or not acp_resume) and (adapter is None or Capability.RESUME_SESSION not in adapter.capabilities):
         raise HTTPException(
             status_code=422,
             detail=f"agent {old.agent!r} does not support session resume",
@@ -1502,6 +1748,9 @@ async def resume_session(sid: str, request: Request):
     # producing a fast-crashing zombie row when the CLI already pruned its
     # conversation history.
     resume_external_id = old.external_session_id
+    if (terminal or acp_resume) and not resume_external_id:
+        raise HTTPException(status_code=422, detail="ACP session has no external session id")
+    missing_native_id = f"{old.agent} session has no native session ID; automatic resume is unavailable"
     recovered_rollout: Path | None = None
     if old.agent == "claude":
         if not resume_external_id:
@@ -1542,6 +1791,8 @@ async def resume_session(sid: str, request: Request):
                 started_at=old.started_at,
             )
         if rollout is None:
+            if not resume_external_id:
+                raise HTTPException(status_code=422, detail=missing_native_id)
             raise HTTPException(
                 status_code=410,
                 detail=(
@@ -1550,19 +1801,33 @@ async def resume_session(sid: str, request: Request):
                 ),
             )
         recovered_rollout = rollout
-        if not resume_external_id:
-            resume_external_id = await asyncio.to_thread(
-                codex_rollout_session_id, rollout,
-            )
-        if not resume_external_id:
+        rollout_external_id = await asyncio.to_thread(
+            codex_rollout_session_id, rollout,
+        )
+        if not rollout_external_id:
             raise HTTPException(
                 status_code=410,
                 detail="Codex rollout exists but has no recoverable session id.",
             )
+        if resume_external_id and resume_external_id != rollout_external_id:
+            log.warning(
+                "repairing split Codex resume identity sid=%s external_id=%s "
+                "-> %s from rollout_path=%s",
+                sid, resume_external_id, rollout_external_id, rollout,
+            )
+        # The rollout is the transcript shown for this history row, and its
+        # line-0 session_meta is the definitive identity.  Old notification
+        # cwd fallback code could poison only the DB id; resuming that stale id
+        # would open a different conversation while the UI still showed this
+        # rollout's history.
+        resume_external_id = rollout_external_id
 
-        # Heal legacy rows before entering the double-click lock so its
-        # re-fetch sees the recovered durable identity too.
-        if not old.external_session_id or not old.rollout_path:
+        # Heal legacy/split rows before entering the double-click lock so its
+        # re-fetch sees one durable ``(id, rollout_path)`` identity.
+        if (
+            old.external_session_id != resume_external_id
+            or old.rollout_path != str(recovered_rollout)
+        ):
             sm = request.app.state.sessionmaker
             async with sm() as db:
                 legacy = await db.get(SessionModel, sid)
@@ -1570,6 +1835,9 @@ async def resume_session(sid: str, request: Request):
                     legacy.external_session_id = resume_external_id
                     legacy.rollout_path = str(recovered_rollout)
                     await db.commit()
+
+    if not resume_external_id:
+        raise HTTPException(status_code=422, detail=missing_native_id)
 
     lock = mgr._resume_locks.setdefault(sid, asyncio.Lock())
     try:
@@ -1581,6 +1849,22 @@ async def resume_session(sid: str, request: Request):
             if fresh_old is None or not fresh_old.external_session_id or fresh_old.superseded_by:
                 raise HTTPException(status_code=409, detail="session already resumed by a concurrent request")
             external_sid_to_resume = fresh_old.external_session_id
+            old_binding = getattr(fresh_old, "runtime_binding", None)
+            conversation_id = (
+                old_binding.conversation_id if old_binding is not None else None
+            )
+            if old_binding is None or old_binding.control_kind == ControlKind.ACP.value:
+                # Failed ACP loads keep their binding for audit. The manager
+                # allocates the next free epoch instead of reusing old+1.
+                runtime_epoch = None
+            else:
+                runtime_epoch = old_binding.runtime_epoch + 1
+            runtime_profile = (
+                old_binding.as_profile() if old_binding is not None else None
+            )
+            if terminal:
+                from csm.runtime.legacy import legacy_profile_for_adapter
+                runtime_profile = legacy_profile_for_adapter(adapter)
 
             # Old row is guaranteed EXITED or CRASHED at this point (see the
             # allow-list at line 361), so its pid is either None or dead. We
@@ -1599,6 +1883,11 @@ async def resume_session(sid: str, request: Request):
                     # Resuming through a different gateway than the original
                     # would move the spend without saying so.
                     launcher=getattr(fresh_old, "launcher", None),
+                    allow_background=bool(getattr(fresh_old, "allow_background", False)),
+                    conversation_id=conversation_id,
+                    runtime_epoch=runtime_epoch,
+                    runtime_profile=runtime_profile,
+                    on_acp_placeholder=on_acp_placeholder,
                 )
             except ClaudeSessionIdConflict as e:
                 raise HTTPException(
@@ -1609,8 +1898,33 @@ async def resume_session(sid: str, request: Request):
                 raise HTTPException(status_code=410, detail=f"cwd or argv[0] not found: {e}")
             except PermissionError as e:
                 raise HTTPException(status_code=403, detail=f"permission denied spawning session: {e}")
+            except ValueError as e:
+                raise HTTPException(status_code=422, detail=str(e)) from e
             except OSError as e:
                 raise HTTPException(status_code=500, detail=f"spawn failed: {e}")
+            except AcpRemoteError as e:
+                if (
+                    fresh_old.agent == "cursor-agent"
+                    and e.code == -32602
+                    and conversation_id is not None
+                ):
+                    page = await request.app.state.conversation_store.history_page(
+                        conversation_id, limit=1
+                    )
+                    if not page.items:
+                        raise HTTPException(
+                            status_code=410,
+                            detail=(
+                                "Cursor rejected session/load for this empty session. "
+                                "It may not have saved history; start a new session."
+                            ),
+                        ) from e
+                code = 410 if "not found" in e.message.lower() else 422
+                raise HTTPException(status_code=code, detail=str(e)) from e
+            except (AcpProtocolError, AcpProcessExited) as e:
+                raise HTTPException(status_code=502, detail=str(e)) from e
+            except TimeoutError as e:
+                raise HTTPException(status_code=504, detail="ACP resume timed out") from e
 
             # Success — mark the old row `superseded_by = new_row.id`. Keep
             # `claude_session_id` intact so we can still find the JSONL if
@@ -1630,11 +1944,10 @@ async def resume_session(sid: str, request: Request):
 
         return _serialize(new_row)
     finally:
-        # Clear the per-sid entry so this dict does not accumulate O(N) locks
-        # on a long-running process. Concurrent /resume of the same sid remains
-        # correctly serialised: a second caller only reaches this pop after
-        # the first has already exited `async with lock`.
-        mgr._resume_locks.pop(sid, None)
+        # WeakValueDictionary drops the lock after all current waiters leave.
+        # Do not pop here: a second waiter may still hold this lock, and a
+        # third resume must not be given a fresh, concurrent lock.
+        del lock
 
 
 @router.post("/{sid}/bind")
@@ -1662,6 +1975,37 @@ async def bind_session(sid: str, body: BindBody, request: Request):
                 status_code=400,
                 detail="body must include `external_session_id` (or legacy `claude_session_id`)",
             )
+        if (sess.agent or "claude") == "codex":
+            from csm.modules.session_manager.changes import (
+                codex_rollout_session_id,
+                find_codex_rollout,
+            )
+
+            rollout = await asyncio.to_thread(
+                find_codex_rollout,
+                settings.codex_sessions_dir,
+                external_session_id=new_id,
+                cwd=sess.cwd,
+                started_at=sess.started_at,
+            )
+            if rollout is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "cannot bind Codex id without its rollout; retry after "
+                        "the thread has written session_meta"
+                    ),
+                )
+            actual_id = await asyncio.to_thread(codex_rollout_session_id, rollout)
+            if actual_id != new_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Codex rollout session id does not match requested id",
+                )
+            # Codex identity is atomic: keeping the previous rollout path while
+            # replacing only this id is the split-brain state that caused
+            # cross-session history and notifications.
+            sess.rollout_path = str(rollout)
         sess.external_session_id = new_id
         await db.commit()
         await db.refresh(sess)
@@ -1886,6 +2230,183 @@ async def attach(websocket: WebSocket, sid: str):
 # directly instead of a conversation id. Additive; desktop is unaffected.
 
 
+def _acp_conversation_id(row: SessionModel) -> str:
+    binding = getattr(row, "runtime_binding", None)
+    if binding is None or binding.control_kind != ControlKind.ACP.value:
+        raise HTTPException(status_code=422, detail="session has no ACP conversation")
+    return binding.conversation_id
+
+
+def _acp_item_json(item) -> dict[str, Any]:
+    return {
+        "id": item.id, "turn_id": item.turn_id, "parent_item_id": item.parent_item_id,
+        "kind": item.kind, "role": item.role, "scope": item.scope,
+        "phase": item.phase, "revision": item.revision, "ordinal": item.ordinal,
+        "content": item.content, "preview_text": item.preview_text,
+        "created_at": iso_utc(item.created_at), "updated_at": iso_utc(item.updated_at),
+    }
+
+
+def _acp_turn_json(turn) -> dict[str, Any]:
+    return {
+        "id": turn.id, "state": turn.state, "runtime_epoch": turn.runtime_epoch,
+        "turn_usage": turn.turn_usage, "raw_usage": turn.raw_usage,
+        "created_at": iso_utc(turn.created_at),
+        "started_at": iso_utc(turn.started_at), "ended_at": iso_utc(turn.ended_at),
+    }
+
+
+def _acp_change_json(change) -> dict[str, Any]:
+    return {
+        "stream_seq": change.stream_seq, "type": change.change_type,
+        "item_id": change.item_id, "turn_id": change.turn_id,
+        "payload": change.payload, "created_at": iso_utc(change.created_at),
+    }
+
+
+def _acp_interaction_json(interaction) -> dict[str, Any]:
+    return {
+        "id": interaction.id, "binding_id": interaction.binding_id,
+        "runtime_epoch": interaction.runtime_epoch, "revision": interaction.revision,
+        "kind": interaction.kind, "state": interaction.state,
+        "payload": interaction.payload, "created_at": iso_utc(interaction.created_at),
+    }
+
+
+@router.get("/{sid}/conversation/snapshot")
+async def acp_conversation_snapshot(
+    sid: str, request: Request, before_ordinal: int | None = None,
+    limit: int = 100,
+):
+    row = await _mgr(request).get_session(sid)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    conversation_id = _acp_conversation_id(row)
+    store = request.app.state.conversation_store
+    try:
+        page = await store.history_page(
+            conversation_id, before_ordinal=before_ordinal, limit=limit
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    pending = await store.pending_interactions(conversation_id)
+    commands = await store.recent_commands(conversation_id)
+    return {
+        "conversation_id": conversation_id,
+        "stream_seq": page.stream_seq,
+        "items": [_acp_item_json(item) for item in page.items],
+        "turns": [_acp_turn_json(turn) for turn in page.turns],
+        "next_before_ordinal": page.next_before_ordinal,
+        "session_usage": page.session_usage,
+        "pending_interactions": [_acp_interaction_json(value) for value in pending],
+        "recent_commands": [{
+            "id": value.id, "client_msg_id": value.client_msg_id,
+            "kind": value.kind, "state": value.state, "payload": value.payload,
+            "error": value.error, "runtime_epoch": value.runtime_epoch,
+        } for value in commands],
+    }
+
+
+@router.get("/{sid}/conversation/changes")
+async def acp_conversation_changes(
+    sid: str, request: Request, after: int = 0, limit: int = 500,
+):
+    row = await _mgr(request).get_session(sid)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    if after < 0:
+        raise HTTPException(status_code=422, detail="after must be nonnegative")
+    try:
+        changes = await request.app.state.conversation_store.changes_after(
+            _acp_conversation_id(row), after=after, limit=limit
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"changes": [_acp_change_json(change) for change in changes],
+            "stream_seq": changes[-1].stream_seq if changes else after}
+
+
+@router.websocket("/{sid}/conversation/stream")
+async def acp_conversation_stream(sid: str, ws: WebSocket):
+    _require_access_ws(ws)
+    mgr: SessionManager = ws.app.state.session_manager
+    row = await mgr.get_session(sid)
+    if row is None:
+        await ws.close(code=4404)
+        return
+    try:
+        conversation_id = _acp_conversation_id(row)
+        after = int(ws.query_params.get("after", "0"))
+        if after < 0:
+            raise ValueError("after must be nonnegative")
+    except (HTTPException, ValueError):
+        await ws.close(code=4400)
+        return
+    await ws.accept()
+    store = ws.app.state.conversation_store
+    try:
+        while True:
+            changes = await store.changes_after(conversation_id, after=after)
+            if changes:
+                await ws.send_json({
+                    "type": "changes",
+                    "changes": [_acp_change_json(change) for change in changes],
+                })
+                after = changes[-1].stream_seq
+                continue
+            try:
+                incoming = await asyncio.wait_for(ws.receive_text(), timeout=1.0)
+                if incoming == "ping":
+                    await ws.send_json({"type": "pong"})
+            except TimeoutError:
+                pass
+    except WebSocketDisconnect:
+        return
+
+
+class _AcpInteractionAnswer(BaseModel):
+    revision: int = Field(..., ge=1)
+    response: dict[str, Any]
+
+
+@router.post("/{sid}/conversation/interactions/{interaction_id}/answer")
+async def answer_acp_interaction(
+    sid: str, interaction_id: str, body: _AcpInteractionAnswer, request: Request,
+):
+    mgr = _mgr(request)
+    row = await mgr.get_session(sid)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    _acp_conversation_id(row)
+    broker = mgr.acp_broker(sid)
+    if broker is None:
+        raise HTTPException(status_code=409, detail="ACP interaction is no longer live")
+    try:
+        answer = await broker.answer(
+            interaction_id, revision=body.revision, response=body.response
+        )
+    except StaleInteraction as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await mgr.acp_interaction_answered(sid)
+    return _acp_interaction_json(answer)
+
+
+@router.post("/{sid}/conversation/cancel")
+async def cancel_acp_conversation_turn(sid: str, request: Request):
+    mgr = _mgr(request)
+    row = await mgr.get_session(sid)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    _acp_conversation_id(row)
+    runtime = mgr.acp_runtime(sid)
+    if runtime is None:
+        raise HTTPException(status_code=409, detail="ACP session is not live")
+    await runtime.cancel()
+    return {"cancel_requested": True}
+
+
 class _SessionMessageBody(BaseModel):
     text: str = Field(..., min_length=1)
     # Optional client-generated idempotency key. Lets the mobile client safely
@@ -1899,6 +2420,10 @@ class _SessionMessageBody(BaseModel):
     # arrow, bare \r) that drive claude's in-terminal pickers (AskUserQuestion /
     # plan approval). A CRLF appended to an arrow-key escape would corrupt it.
     raw: bool = False
+    # Codex answers identify the pending request and its current question.
+    # This is explicit user intent, not inference from arbitrary user text.
+    choice_tool_id: str | None = None
+    choice_step: int | None = Field(default=None, ge=0)
 
 
 # Bounded in-memory dedup of (session_id, client_msg_id). In-memory is enough:
@@ -1936,6 +2461,25 @@ def _send_remember(sid: str, mid: str) -> None:
 
 
 
+async def _advance_codex_choice(sid: str, body: _SessionMessageBody, request: Request) -> dict | None:
+    sm = request.app.state.sessionmaker
+    async with sm() as db:
+        fresh = await db.get(SessionModel, sid)
+        pc = fresh.pending_choice if fresh else None
+        if pc and pc.get("tool_id") == body.choice_tool_id and pc.get("step", 0) == body.choice_step:
+            next_step = body.choice_step + 1
+            if next_step < len(pc.get("input", {}).get("questions", [])):
+                fresh.pending_choice = {**pc, "step": next_step}
+            else:
+                queued = pc.get("queued", [])
+                fresh.pending_choice = {**queued[0], "queued": queued[1:]} if queued else None
+                if fresh.status == SessionStatus.WAITING_INPUT:
+                    fresh.status = (SessionStatus.WAITING_INPUT if any(q.get("isBlocking") for q in queued)
+                                    else SessionStatus.RUNNING)
+            await db.commit()
+        return fresh.pending_choice if fresh else None
+
+
 @router.post("/{sid}/message")
 async def send_session_message(
     sid: str, body: _SessionMessageBody, request: Request
@@ -1950,6 +2494,25 @@ async def send_session_message(
     row = await mgr.get_session(sid)
     if row is None:
         raise HTTPException(status_code=404, detail="session not found")
+    binding = getattr(row, "runtime_binding", None)
+    if binding is not None and binding.control_kind == ControlKind.ACP.value:
+        if body.raw or body.choice_tool_id or body.choice_step is not None:
+            raise HTTPException(status_code=422, detail="ACP messages require plain text; use the interaction API for answers")
+        if not body.client_msg_id:
+            raise HTTPException(status_code=422, detail="ACP messages require client_msg_id")
+        if not body.text.strip():
+            raise HTTPException(status_code=422, detail="ACP message cannot be blank")
+        if mgr.acp_runtime(sid) is None:
+            raise HTTPException(status_code=409, detail="ACP session is not live")
+        try:
+            receipt = await mgr.submit_acp_prompt(
+                sid, body.text, client_msg_id=body.client_msg_id
+            )
+        except IdempotencyConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (AcpProcessExited, RuntimeIdentityError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"sent": sid, "accepted": True, **receipt}
     chunks: list[bytes]
     if body.raw:
         # Verbatim key sequence (interactive-picker driving) — no framing.
@@ -1978,7 +2541,26 @@ async def send_session_message(
         # Dedup a retried send BEFORE writing — the first attempt may have
         # written successfully and only lost its response on the tunnel.
         if body.client_msg_id and _send_already_seen(sid, body.client_msg_id):
+            if body.choice_tool_id:
+                pending = await _advance_codex_choice(sid, body, request)
+                return {"sent": sid, "deduped": True, "pending_choice": pending}
             return {"sent": sid, "deduped": True}
+        if body.choice_tool_id:
+            row = await mgr.get_session(sid)
+            pc = getattr(row, "pending_choice", None)
+            if (row is None or row.agent != "codex" or not pc
+                    or pc.get("tool_id") != body.choice_tool_id
+                    or pc.get("step", 0) != body.choice_step):
+                raise HTTPException(status_code=409, detail="question changed; refresh before answering")
+            questions = pc.get("input", {}).get("questions", [])
+            if not isinstance(questions, list) or body.choice_step >= len(questions):
+                raise HTTPException(status_code=409, detail="question no longer available")
+            options = questions[body.choice_step].get("options") or []
+            if options:
+                if not body.raw or body.text not in [str(i + 1) for i in range(min(9, len(options)))]:
+                    raise HTTPException(status_code=422, detail="invalid question option")
+            elif body.raw:
+                raise HTTPException(status_code=422, detail="freeform answers require text framing")
         written, total = await mgr.write_input_sequence(sid, chunks)
         if written <= 0:
             raise HTTPException(status_code=409, detail="session not live")
@@ -2002,6 +2584,11 @@ async def send_session_message(
         # 503 (short write) both stay retryable.
         if body.client_msg_id:
             _send_remember(sid, body.client_msg_id)
+        if body.choice_tool_id:
+            # Persist the explicitly submitted question cursor. A receipt from
+            # request_user_input_async cannot provide this identity itself.
+            pending = await _advance_codex_choice(sid, body, request)
+            return {"sent": sid, "pending_choice": pending}
     return {"sent": sid}
 
 
@@ -2111,12 +2698,24 @@ def _user_message_index(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 @router.websocket("/{sid}/messages")
-async def session_message_stream(ws: WebSocket, sid: str):
+async def session_message_stream(ws: WebSocket, sid: str, subagent: str | None = None):
     """Structured chat message stream for a session.
 
     Tails the session's own transcript and emits the same envelope as the
     agent conversation WS (session_status / history / per-line events).
     Read-only: sending goes through POST /api/sessions/{sid}/message.
+
+    `?subagent=<agentId>` streams one of the session's SUBAGENTS instead.
+    Named `subagent` and not `agent` because `agent` already means "which CLI"
+    everywhere in this file — `Session.agent`, `_agent_supports()` — and the
+    first cut of this shadowed that local, silently resolving every request to
+    `agent-claude.jsonl`. A
+    subagent is a transcript, not a session — it has no pid, cannot be sent to
+    and cannot be resumed — so it gets a query parameter here rather than a
+    Session row of its own, which would mean teaching every lifecycle hook that
+    some sessions have no process behind them. Everything below the path
+    resolution is a function of `path` alone, so the history cache, the
+    400-event tail, `load_history` paging and the jump rail all come free.
 
     Works for claude and codex alike — `route_record()` dispatches on record
     shape and returns one schema for both, so only the file lookup differs
@@ -2133,6 +2732,17 @@ async def session_message_stream(ws: WebSocket, sid: str):
         await ws.close(code=4404)
         return
     agent = (row.agent or "claude")
+    if agent == "opencode" and row.external_session_id:
+        binding = getattr(row, "runtime_binding", None)
+        if binding is None or binding.control_kind == "pty":
+            if subagent:
+                await ws.send_json({"type": "error", "detail": "OpenCode subagent selection is not supported"})
+                await ws.close(code=4400)
+                return
+            from csm.api.opencode_history import stream_history
+
+            await stream_history(ws, mgr, row)
+            return
     if not _agent_supports(ws.app, agent, Capability.TRANSCRIPT):
         await ws.send_json(
             {"type": "error", "detail": f"chat not supported for agent {agent!r}"}
@@ -2221,6 +2831,31 @@ async def session_message_stream(ws: WebSocket, sid: str):
             )
             await ws.close(code=4503)
             return
+
+    # Swap in a subagent's transcript. Deliberately AFTER the wait loop above:
+    # a subagent cannot exist before its parent has a transcript, so reusing
+    # that wait costs nothing and removes a second readiness path.
+    subagent_id = (subagent or "").strip()
+    if subagent_id:
+        try:
+            sub_path = subagent_transcript(path, subagent_id)
+        except ValueError:
+            # The id is interpolated into a path, so a malformed one is
+            # refused rather than resolved.
+            await ws.send_json({"type": "error", "detail": "bad agent id"})
+            await ws.close(code=4400)
+            return
+        if not sub_path.is_file():
+            # Permanent, unlike 4503 above: every one of the 328 launches in
+            # the local corpus has its file on disk from the moment it is
+            # announced, so a missing one is a wrong id, not a slow write.
+            await ws.send_json(
+                {"type": "error", "detail": "subagent transcript not found"}
+            )
+            await ws.close(code=4404)
+            return
+        path = sub_path
+
     await ws.send_json(
         {
             "type": "session_status",
@@ -2228,7 +2863,11 @@ async def session_message_stream(ws: WebSocket, sid: str):
             "external_session_id": row.external_session_id,
             "claude_session_id": row.external_session_id,
             "jsonl_path": str(path),
-            "pending_choice": getattr(row, "pending_choice", None),
+            # A picker belongs to the session, so it must not follow the user
+            # into a subagent screen that has no way to answer it.
+            "pending_choice": (
+                None if subagent_id else getattr(row, "pending_choice", None)
+            ),
         }
     )
 
@@ -2284,7 +2923,9 @@ async def session_message_stream(ws: WebSocket, sid: str):
                 # tool_use is only in the transcript once claude has flushed
                 # it, and a stalled flush left mobile with a session it knew
                 # was blocked and no options to show for 40 minutes.
-                "pending_choice": getattr(row, "pending_choice", None),
+                "pending_choice": (
+                    None if subagent_id else getattr(row, "pending_choice", None)
+                ),
             })
         except Exception as e:
             if _client_gone(e):
@@ -2295,6 +2936,43 @@ async def session_message_stream(ws: WebSocket, sid: str):
     # Live tail resumes exactly after the snapshot — no re-parse, no gap.
     tail = JsonlFastTail(path=path, on_event=on_event, poll_interval_sec=0.2)
     await tail.start(replay_from_start=False, start_offset=parsed_offset)
+
+    # What the session's subagents are doing right now. Nothing about a running
+    # subagent reaches this transcript — its tool_result was filed the instant
+    # it was LAUNCHED — so without this a 40-minute agent is a card that has
+    # already reported success and then goes quiet.
+    #
+    # Started unconditionally rather than gated on the directory existing: an
+    # agent can be launched while the client is attached, and the cost of being
+    # wrong is one failing scandir every 2s. A tick with nothing new sends
+    # nothing at all.
+    async def _on_subagents(state: dict[str, dict[str, Any]]) -> None:
+        async with send_lock:
+            try:
+                await ws.send_json({"type": "subagent_progress", "agents": state})
+            except Exception as e:
+                if not _client_gone(e):
+                    log.exception("subagent progress send failed for %s", sid)
+
+    progress: SubagentProgressPoller | None = None
+    if not subagent_id:
+        # `subagents/` is cumulative for the life of the transcript, and one
+        # transcript outlives many claude processes: this session's JSONL was
+        # shared by ten CSM rows, nine already exited. A subagent is an
+        # in-process child, so anything last written before THIS row started
+        # belongs to a process that is gone. Without it, an agent killed
+        # mid-tool-call spins on the phone forever — its tail has an
+        # unanswered tool_use, which no quiet period may overrule.
+        started = getattr(row, "started_at", None)
+        alive_since = (
+            started.replace(tzinfo=started.tzinfo or UTC).timestamp()
+            if started is not None
+            else None
+        )
+        progress = SubagentProgressPoller(
+            subagents_dir(path), _on_subagents, alive_since=alive_since
+        )
+        await progress.start()
 
     # The picker can appear while the client is already attached, and it is
     # written by the hook rather than the transcript, so the tail above will
@@ -2327,7 +3005,11 @@ async def session_message_stream(ws: WebSocket, sid: str):
                         log.exception("pending_choice push failed for %s", sid)
                     return
 
-    choice_watcher = asyncio.create_task(_watch_pending_choice())
+    # Same reason the frame above is suppressed: nothing in a subagent view can
+    # answer a picker, so polling the row for one is pure tunnel traffic.
+    choice_watcher = (
+        None if subagent_id else asyncio.create_task(_watch_pending_choice())
+    )
 
     try:
         while True:
@@ -2369,5 +3051,8 @@ async def session_message_stream(ws: WebSocket, sid: str):
     except Exception:
         log.exception("session ws receive failed for %s", sid)
     finally:
-        choice_watcher.cancel()
+        if choice_watcher is not None:
+            choice_watcher.cancel()
+        if progress is not None:
+            await progress.stop()
         await tail.stop()

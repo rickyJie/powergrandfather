@@ -5,6 +5,7 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { sessionsApi } from '../api/sessions'
+import { openTerminalUrl } from '../composables/useXtermFileLinks'
 
 const props = defineProps<{ sid: string }>()
 
@@ -30,6 +31,11 @@ function ensureTerminal() {
     scrollback: 10000,
     disableStdin: true,
     cursorBlink: false,
+    // Saved snapshots carry OSC-8 hyperlinks too; clicks must respect the
+    // same OSS-reader routing as the live terminal (see useTerminalManager).
+    linkHandler: {
+      activate: (_ev: MouseEvent, uri: string) => openTerminalUrl(uri),
+    },
     theme: {
       background: '#0b0b0b',
       foreground: '#DCDCDC',

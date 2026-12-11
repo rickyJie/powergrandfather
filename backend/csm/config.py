@@ -24,6 +24,20 @@ class Settings(BaseSettings):
     # SQLite path (relative to project_root if not absolute)
     db_path: Path = Path("csm.db")
 
+    # Automatic csm.db backups (see csm.core.db_guard). Online backup via
+    # SQLite's backup API, taken shortly after boot and then every interval,
+    # pruned to `auto_backup_keep` copies under backups/. The start scripts
+    # use them to self-heal a corrupted db on restart (2026-11 incidents).
+    auto_backup_enabled: bool = True
+    auto_backup_interval_sec: float = 86400.0
+    auto_backup_keep: int = 7
+
+    # 手机端独立 OSS 阅读器进程（`python -m mobile.oss_reader`）监听的回环
+    # 端口。web 端通过 /api/oss-reader/* 启停它，并经同源反代
+    # /api/oss-reader/proxy/* 访问——SSH 隧道场景下该端口不在隧道内，浏览器
+    # 打不开 127.0.0.1:8001，只能借 CSM 转发。
+    oss_reader_port: int = 8001
+
     # Loopback-only by default: the console is reachable only from the host
     # itself (open it over an SSH tunnel — VSCode port-forward or `ssh -L` —
     # so it's never exposed on the LAN). Set CSM_HOST=0.0.0.0 (or pass a HOST
@@ -119,6 +133,8 @@ class Settings(BaseSettings):
     # instant, and a tick that finds nothing changed sends nothing — the cost
     # of a fast tick is one local SQLite SELECT, never a byte on the tunnel.
     session_watch_interval_sec: float = 1.0
+    # Backgrounded-claude status poll (modules/session_manager/bg_jobs.py).
+    bg_job_watch_interval_sec: float = 2.0
     ring_buffer_bytes: int = 1024 * 1024  # 1 MiB
     # Durable tail snapshots for ended-session review. Each file is named
     # `<csm-session-id>.ansi` and contains at most `ring_buffer_bytes`.
@@ -211,6 +227,43 @@ class Settings(BaseSettings):
     proxy_auto_sniff: bool = True
     proxy_env_file: Path = Path.home() / ".csm" / "proxy.env"
     proxy_sniff_timeout_sec: float = 3.0
+
+    # ---- Cluster resource snapshot -------------------------
+    # Read-only upstream used by the compact CPU/GPU widget in the desktop
+    # header and mobile session drawer.  Requests are made server-side so the
+    # browser never receives other users' namespace / pod data.  Set
+    # `CSM_RESOURCE_MONITOR_URL=` (empty) to disable the widget on a host with
+    # no access to that network.
+    #
+    # The namespace default is a GUESS — `ws-<home dir name>`, a common
+    # workspace convention — and it is wrong for anyone whose workspace isn't
+    # named after their unix account (service accounts, shared team
+    # workspaces, a container whose home is /root).  A wrong name is a plain
+    # 404 upstream, which this module turns into `mine.active = false` rather
+    # than an error, because the cluster-wide half of the snapshot is still
+    # perfectly good.  Both UIs render that flag as "namespace X 不存在" — do
+    # NOT let it degrade back into a row of zeroes, which is indistinguishable
+    # from a real workspace running nothing.  Override with
+    # `CSM_RESOURCE_MONITOR_NAMESPACE=ws-whatever`.
+    #
+    # Empty by default, for the same reason as `oss_base_url` above: a cluster
+    # monitor is deployment-specific, and baking one in both leaks the author's
+    # infrastructure and points every other deployment at a host it can't
+    # reach. Set `CSM_RESOURCE_MONITOR_URL` to the monitor's API root to enable
+    # it; while unset the endpoint returns 503 and the widget renders as `—`.
+    resource_monitor_url: str = ""
+    resource_monitor_namespace: str = Field(
+        default_factory=lambda: f"ws-{Path.home().name}"
+    )
+    # Must stay well BELOW the clients' poll interval (15s).  At equal periods
+    # a poll lands at a random phase inside the cache window and serves data
+    # up to a full TTL old — measured as ~7.5s of median end-to-end latency
+    # bought for nothing, since a refresh costs 33ms.  Below the poll
+    # interval, essentially every poll misses and gets a fresh fetch.  Lowering
+    # it is only safe because `current()` collapses concurrent callers on its
+    # own rather than relying on the TTL to do it.
+    resource_monitor_cache_sec: float = 8.0
+    resource_monitor_timeout_sec: float = 8.0
 
     # ---- Sync v2 agent-driven decision execution ----
     # The SyncAgent's LLM decision step runs as a real AUTO session spawned

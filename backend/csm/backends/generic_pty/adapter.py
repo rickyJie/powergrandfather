@@ -1,8 +1,8 @@
-"""GenericPtyAdapter — one class, N catalogue rows.
+"""GenericPtyAdapter — legacy terminal adapter for catalogue entries.
 
-A session-only agent CLI: CSM can spawn it in a PTY and show you the terminal,
-and that is all. It declares NO capabilities, which is load-bearing rather
-than lazy:
+A catalogue CLI's PTY profile uses this adapter. Structured ACP profiles use
+the separate conversation runtime and persist capabilities on RuntimeBinding.
+The PTY adapter declares no transcript or resume capability, which matters:
 
   - `Capability.TRANSCRIPT` absent keeps it out of EventStream's
     `scan_events()` fan-out entirely, so it never competes for another
@@ -10,8 +10,8 @@ than lazy:
     duplicated messages, double-counted usage — and that failure is silent.
   - `RESUME_SESSION` absent makes `POST /api/sessions/{id}/resume` answer 422
     with a real reason instead of spawning something that cannot restore.
-  - Chat refuses it up front, so the client falls back to the terminal view
-    rather than holding a socket that will never emit.
+  - Legacy PTY chat falls back to the terminal view; ACP sessions use their
+    binding's feature snapshot to choose structured chat and resume.
 
 Everything else — `/api/backends` serialization, the flag panel, the agent
 selector, the badge — it gets for free by being a registry member like any
@@ -58,13 +58,20 @@ class GenericPtyAdapter:
         self.icon = (spec.label or spec.id)[:1].upper()
         self.color = _PALETTE[sum(spec.id.encode()) % len(_PALETTE)]
         # Resolved once at construction. See catalogue.resolve_binary for why
-        # the absolute path is pinned rather than re-resolved at spawn.
+        # the absolute path is pinned after discovery.  A missing binary is
+        # re-resolved on later probes so installing a known CLI does not
+        # require rebuilding the registry or restarting the backend.
         self._binary = binary if binary is not None else resolve_binary(spec)
+
+    def _resolved_binary(self) -> str | None:
+        if self._binary is None:
+            self._binary = resolve_binary(self.spec)
+        return self._binary
 
     # ---- UI schema ----
     def default_argv(self) -> str:
         return " ".join(
-            build_spawn_argv(self.spec, self._binary or self.spec.bins[0])
+            build_spawn_argv(self.spec, self._resolved_binary() or self.spec.bins[0])
         )
 
     def flags_schema(self) -> list[FlagDescriptor]:
@@ -91,14 +98,14 @@ class GenericPtyAdapter:
         return None
 
     def probe(self) -> AdapterStatus:
-        if not self._binary:
+        if not self._resolved_binary():
             hint = self.spec.install or {}
             how = "; ".join(f"{k}: {v}" for k, v in hint.items())
             return AdapterStatus(
                 name=self.name,
                 installed=False,
                 authenticated=False,
-                error=f"{self.spec.bins[0]!r} not found on PATH"
+                error=f"{self.spec.bins[0]!r} not found on PATH or in user install dirs"
                 + (f" — install with {how}" if how else ""),
                 capabilities=self.capabilities,
             )
@@ -145,10 +152,16 @@ class GenericPtyAdapter:
         guessing wrong both breaks the spawn and leaks the prompt into
         /proc/<pid>/cmdline. SessionManager's PTY-write fallback delivers it.
         """
-        if base_argv and base_argv[0] not in self.spec.bins and base_argv[0] != self._binary:
+        binary = self._resolved_binary()
+        if base_argv and base_argv[0] not in self.spec.bins and base_argv[0] != binary:
             # Explicit override (tests use ["bash", "-i"]) — strict pass-through.
             return AdapterArgvResult(argv=list(base_argv))
-        argv = build_spawn_argv(self.spec, self._binary or self.spec.bins[0])
+        if base_argv and binary and base_argv[0] == binary and base_argv != build_spawn_argv(self.spec, binary):
+            # A selected runtime profile may provide additional terminal
+            # flags. The catalogue's generic argv is only the default, not a
+            # reason to discard that explicitly resolved profile command.
+            return AdapterArgvResult(argv=list(base_argv))
+        argv = build_spawn_argv(self.spec, binary or self.spec.bins[0])
         if extra_args:
             argv = argv + list(extra_args)
         return AdapterArgvResult(argv=argv)
@@ -192,6 +205,23 @@ class GenericPtyAdapter:
 
     def write_memory_marker_block(self, path: Path, marker_id: str, body: str) -> None:
         raise NotImplementedError(f"{self.name} has no sync support.")
+
+    # ---- long-term memory store: no surface we can honestly claim ----
+    # A catalogue CLI's memory layout (if it has one at all) is unknown to
+    # us. Guessing a path and writing there would scatter files into a
+    # config dir nobody reads — worse than declining, because it looks like
+    # it worked. MEMORY_STORE is never in this adapter's capability set.
+
+    def memory_store_root(self, project_cwd: str | None) -> Path | None:
+        return None
+
+    def write_memory_store(
+        self, entries: list[Any], *, project_cwd: str | None,
+    ) -> dict[str, Any]:
+        raise NotImplementedError(f"{self.name} has no memory store.")
+
+    def read_memory_store(self, project_cwd: str | None) -> list[Any]:
+        return []
 
     async def mcp_add(
         self,

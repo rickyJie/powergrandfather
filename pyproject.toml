@@ -60,11 +60,15 @@ include = ["csm*"]
 # linters can see them; that means they must be shipped as package data or a
 # non-editable install renders unstyled pages.
 [tool.setuptools.package-data]
-"csm.api._assets" = ["*.css", "*.js", "*.html"]
+# `pdfjs/*.mjs` is the vendored PDF renderer (see _assets/pdfjs/VENDOR.md) —
+# served as static files by /api/files/_pdfjs/{name}, so it has to ship too.
+"csm.api._assets" = ["*.css", "*.js", "*.html", "pdfjs/*.mjs", "pdfjs/LICENSE"]
 # Agent-CLI catalogue for the session module. Shipped as YAML rather than a
 # Python literal so it can be edited without a release — the CLI landscape it
 # describes turns over faster than this package does.
 "csm.data" = ["*.yaml"]
+"csm.backends.pi" = ["*.mjs"]
+"csm.backends.opencode" = ["observer/*.js", "observer/package.json"]
 
 [tool.ruff]
 line-length = 100

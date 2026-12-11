@@ -13,6 +13,16 @@
 // `S3_URI_RE` is exported so the terminal matcher uses this exact pattern too:
 // the same URI must produce the same href whether it was printed to a PTY or
 // to a chat bubble.
+//
+// A second knob lives here: the managed OSS reader (「OSS 查看」in the
+// Sessions toolbar). While the reader is healthy, OSS links of BOTH
+// spellings — `s3://bucket/key` and `https://oss-host/bucket/key` — route to
+// its same-origin inline viewer (`/api/oss-reader/proxy/open`) instead of
+// the 302 redirect / direct href: the desktop twin of the phone's OSS 查看
+// feature, and the user-facing contract "switch on ⇒ every OSS link opens
+// through the proxy". The gates default FALSE for the same reason
+// `ossConfigured` does: a link that renders must resolve, and an unhealthy
+// reader must never be pointed at.
 
 /**
  * Tail of an `s3://` URI, matched AFTER the `s3:` schema prefix.
@@ -42,6 +52,9 @@ export const S3_URI_RE = /s3:\/\/[A-Za-z0-9._\-/]*[A-Za-z0-9_\-/]/g
 /** Prefix of every href this module produces; also the `target=_blank` gate. */
 export const OSS_REDIRECT_PATH = '/api/files/oss-redirect'
 
+/** Prefix of the inline reader's viewer page; see `ossReaderUrl`. */
+export const OSS_READER_OPEN_PATH = '/api/oss-reader/proxy/open'
+
 /**
  * Whether the server has an OSS host configured (`settings.oss_base_url`).
  *
@@ -52,15 +65,119 @@ export const OSS_REDIRECT_PATH = '/api/files/oss-redirect'
  * written for have no OSS host at all — for them `s3://` must stay plain
  * text, exactly as it did before the redirect was wired up.
  */
+/**
+ * Bumped by every gate setter below. Rendered-HTML caches (ChatMessage
+ * computes its markdown ONCE per text) watch this ref and re-render when a
+ * gate moves — without it, messages mounted before `/api/version` (fetched
+ * AFTER app.mount by design, to never delay first paint) keep baking
+ * pre-gate hrefs forever: OSS links stayed direct even with the reader on.
+ */
+import { ref } from 'vue'
+
+export const ossGatesEpoch = ref(0)
+
+function bumpEpoch(): void {
+  ossGatesEpoch.value += 1
+}
+
 let ossConfigured = false
+
+/** Base URL of the configured OSS host ("" when unset); see `setOssBaseUrl`. */
+let ossBaseUrl = ''
+
+/**
+ * Set from the boot-time `/api/version` fetch; see `main.ts`. Mirrors the
+ * backend's `settings.oss_base_url` verbatim — the same string the reader's
+ * `/open` validates http(s) links against, so a URL recognised here is a URL
+ * the reader accepts there.
+ */
+export function setOssBaseUrl(value: string): void {
+  ossBaseUrl = value.replace(/\/+$/, '')
+  bumpEpoch()
+}
 
 /** Set from the boot-time `/api/version` fetch; see `main.ts`. */
 export function setOssConfigured(value: boolean): void {
   ossConfigured = value
+  bumpEpoch()
 }
 
 /** Read the gate — exported for the terminal matcher, which registers late. */
 export function isOssConfigured(): boolean {
+  return ossConfigured
+}
+
+/**
+ * Same-origin inline viewer page for an `s3://` URI, served through the
+ * backend's reverse proxy. Unlike `ossRedirectUrl` this needs no OSS web
+ * host — the reader streams the object itself.
+ */
+export function ossReaderUrl(uri: string): string {
+  return `${OSS_READER_OPEN_PATH}?uri=${encodeURIComponent(uri)}`
+}
+
+/**
+ * Whether the managed OSS reader is answering (`/api/oss-reader/status` →
+ * `healthy`). Held here next to `ossConfigured` because it is the second
+ * half of the same promise: a link that renders must resolve.
+ *
+ * Same discipline as `ossConfigured` — defaults FALSE (links stay on the
+ * plain 302 redirect, exactly as before this existed), is raised/lowered
+ * only by `setOssReaderHealthy` from the Sessions toolbar switch, and is
+ * read per use, never baked in at install time. Note the reader does NOT
+ * open the linkify gate on its own: the viewer's content endpoint reuses
+ * `csm.api.oss_preview`, which refuses to serve without
+ * `settings.oss_base_url` — a reader without an OSS host renders a shell
+ * whose iframe errors, i.e. a link that does not resolve.
+ */
+let ossReaderHealthy = false
+
+/** Set from the Sessions「OSS 查看」switch; see views/Sessions.vue. */
+export function setOssReaderHealthy(value: boolean): void {
+  ossReaderHealthy = value
+  bumpEpoch()
+}
+
+/** Read the reader gate — same read-per-use contract as `isOssConfigured`. */
+export function isOssReaderHealthy(): boolean {
+  return ossReaderHealthy
+}
+
+/**
+ * Whether `url` is an http(s) link into the configured OSS host — i.e. one
+ * the reader can open (`/open` accepts exactly this shape). Requires the
+ * base URL from `/api/version`; without it nothing matches and OSS links
+ * keep their direct href, which is the pre-reader behaviour.
+ */
+export function isOssHttpUrl(url: string): boolean {
+  return ossBaseUrl !== '' && /^https?:\/\//i.test(url) && url.startsWith(`${ossBaseUrl}/`)
+}
+
+/**
+ * THE href resolver for OSS links of either spelling — `s3://bucket/key` and
+ * `https://oss-host/bucket/key`. When the reader is healthy BOTH go to its
+ * inline viewer (the user-facing contract of the「OSS 查看」switch: on ⇒
+ * every OSS link opens through the proxy); otherwise the s3:// spelling
+ * falls back to the 302 redirect and http(s) links keep their direct href.
+ */
+export function ossOpenUrl(uri: string): string {
+  return ossReaderHealthy ? ossReaderUrl(uri) : ossRedirectUrl(uri)
+}
+
+/** Chat/terminal href for an OSS http(s) URL — reader-aware, else unchanged. */
+export function ossHttpHref(url: string): string {
+  return ossReaderHealthy && isOssHttpUrl(url) ? ossReaderUrl(url) : url
+}
+
+/**
+ * Whether `s3://` should linkify AT ALL: an OSS host is configured. The
+ * reader only switches WHERE a link lands (`ossOpenUrl`), never whether it
+ * renders — both the redirect and the viewer's content endpoint need
+ * `settings.oss_base_url`, so gating on anything else could render a link
+ * that opens to an error. Exported for the terminal matcher so both
+ * surfaces gate identically.
+ */
+export function isOssLinkable(): boolean {
   return ossConfigured
 }
 
@@ -71,7 +188,9 @@ export function ossRedirectUrl(uri: string): string {
 
 /** Whether an href is one this module rewrote (or a plain web link). */
 export function opensInNewTab(href: string): boolean {
-  return /^https?:\/\//i.test(href) || href.startsWith(OSS_REDIRECT_PATH)
+  return /^https?:\/\//i.test(href)
+    || href.startsWith(OSS_REDIRECT_PATH)
+    || href.startsWith(OSS_READER_OPEN_PATH)
 }
 
 // markdown-it's own types differ between the two packages' majors, and this
@@ -86,8 +205,9 @@ interface LinkifyCapable {
 }
 
 /**
- * Teach a markdown-it instance to linkify `s3://` URIs, pointing them at the
- * redirect endpoint while still DISPLAYING the original URI.
+ * Teach a markdown-it instance to linkify `s3://` URIs, pointing them at
+ * `ossOpenUrl` (inline reader when healthy, redirect endpoint otherwise)
+ * while still DISPLAYING the original URI.
  *
  * The href rewrite happens in the `link_open` renderer rule, not in linkify's
  * `normalize` hook. `normalize` looks like the obvious place and is wrong
@@ -103,8 +223,9 @@ export function installOssLinks(md: LinkifyCapable): void {
   md.linkify.add('s3:', {
     validate(text: string, pos: number): number {
       // Read the gate per-call, not at install time: `installOssLinks` runs at
-      // module init, well before `/api/version` has answered.
-      if (!ossConfigured) return 0
+      // module init, well before `/api/version` (or a reader status poll) has
+      // answered.
+      if (!isOssLinkable()) return 0
       const m = S3_TAIL_RE.exec(text.slice(pos))
       return m ? m[0].length : 0
     },
@@ -123,8 +244,16 @@ export function installOssLinks(md: LinkifyCapable): void {
     // same gate here. Ungated it would keep the raw `s3://` href, which no
     // browser can follow — dead either way, but this way it is not dressed up
     // as a CSM endpoint.
-    if (ossConfigured && href.startsWith('s3://')) {
-      tokens[idx].attrSet('href', ossRedirectUrl(href))
+    if (isOssLinkable() && href.startsWith('s3://')) {
+      tokens[idx].attrSet('href', ossOpenUrl(href))
+    }
+    // OSS http(s) links (bare or `[label](…)`) go through the same-origin
+    // reader while it is healthy — the「OSS 查看」contract: on ⇒ every OSS
+    // spelling opens the proxy viewer. Reader off (or base URL unknown) ⇒
+    // unchanged direct href, exactly as before.
+    const resolved = tokens[idx].attrGet('href') || ''
+    if (ossReaderHealthy && isOssHttpUrl(resolved)) {
+      tokens[idx].attrSet('href', ossReaderUrl(resolved))
     }
     if (opensInNewTab(tokens[idx].attrGet('href') || '')) {
       tokens[idx].attrSet('target', '_blank')

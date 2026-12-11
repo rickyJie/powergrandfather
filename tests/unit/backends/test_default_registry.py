@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from csm.backends import (
     DEFAULT_AGENT_NAME,
+    AdapterRegistry,
+    build_catalogue_adapters,
     build_default_registry,
+    refresh_catalogue_adapters,
 )
 from csm.backends.base import Capability
+from csm.backends.catalogue import CliSpec, DetectedCli
 
 
 def test_default_registry_has_claude_and_codex():
@@ -18,9 +22,8 @@ def test_default_registry_extras_are_all_transcript_less():
     """Anything beyond the two core agents came from the CLI catalogue.
 
     The count is deliberately NOT asserted: the registry now also holds a
-    GenericPtyAdapter per session-only CLI installed on THIS machine, so a
-    fixed number would pass or fail on whether the developer happens to have
-    aider on their PATH.
+    GenericPtyAdapter per known session-only CLI, so catalogue growth should
+    not force this test to change its expected count.
 
     The invariant that actually matters is stronger and machine-independent:
     claude and codex are always present, and every extra is transcript-less.
@@ -28,6 +31,7 @@ def test_default_registry_extras_are_all_transcript_less():
     scan_events() fan-out and could double-ingest another adapter's corpus.
     """
     r = build_default_registry()
+    resumable = set()
     for name in r.names():
         if name in {"claude", "codex"}:
             assert Capability.TRANSCRIPT in r.get(name).capabilities
@@ -35,7 +39,14 @@ def test_default_registry_extras_are_all_transcript_less():
         assert Capability.TRANSCRIPT not in r.get(name).capabilities, (
             f"catalogue adapter {name!r} must not claim a transcript"
         )
-        assert Capability.RESUME_SESSION not in r.get(name).capabilities
+        if Capability.RESUME_SESSION in r.get(name).capabilities:
+            resumable.add(name)
+    # Asserted as a set rather than a membership test against a name list: the
+    # real invariant is "these CLIs can restore a conversation", and hardcoding
+    # which ones was exactly the pattern that made a new adapter require an
+    # edit here before its Resume button worked. Adding a resumable CLI means
+    # updating this set AND having a reason; silently gaining one does not.
+    assert resumable == {"opencode", "cursor-agent", "pi", "dsh"}
 
 
 def test_default_registry_first_registered_is_default_seed():
@@ -53,3 +64,24 @@ def test_default_registry_is_fresh_each_call():
     assert r1 is not r2
     # Adapter instances also independent
     assert r1.get("claude") is not r2.get("claude")
+
+
+def test_catalogue_refresh_registers_cli_installed_after_startup(monkeypatch):
+    spec = CliSpec(
+        id="latecli", label="Late CLI", kind="external",
+        bins=("latecli",), argv=("{bin}",),
+    )
+    monkeypatch.setattr(
+        "csm.backends.catalogue.detect_all",
+        lambda: [DetectedCli(spec=spec, path=None)],
+    )
+    assert build_catalogue_adapters() == []
+
+    registry = AdapterRegistry(catalogue_refresh=True)
+    monkeypatch.setattr(
+        "csm.backends.catalogue.detect_all",
+        lambda: [DetectedCli(spec=spec, path="/opt/latecli")],
+    )
+    assert refresh_catalogue_adapters(registry) == ["latecli"]
+    assert registry.get("latecli").probe().installed is True
+    assert refresh_catalogue_adapters(registry) == []

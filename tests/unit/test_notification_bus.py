@@ -482,8 +482,8 @@ async def test_assistant_done_ignores_terminal_duplicate_external_id(setup):
         assert live.last_assistant_msg == "finished"
 
 
-async def test_codex_fallback_never_rebinds_claude_in_same_cwd(setup):
-    """Missing Codex binding must not steal a newer Claude session."""
+async def test_codex_never_uses_cwd_as_identity(setup):
+    """An unprojected Codex event is dropped even with one same-cwd row."""
     _, sm, es, _ = setup
     now = datetime.now(UTC).replace(tzinfo=None)
     async with sm() as db:
@@ -516,8 +516,230 @@ async def test_codex_fallback_never_rebinds_claude_in_same_cwd(setup):
         claude = await db.get(Session, "claude-live")
         codex = await db.get(Session, "codex-live")
         assert claude.external_session_id == "claude-id"
-        assert codex.external_session_id == "codex-id"
-        assert codex.rollout_path == "/rollout/codex.jsonl"
+        assert codex.external_session_id is None
+        assert codex.rollout_path is None
+        notifications = (await db.execute(select(Notification))).scalars().all()
+        assert notifications == []
+
+
+async def test_codex_fallback_never_rebinds_an_already_bound_session(setup):
+    """An unrelated Codex thread in the same cwd is not a rotation.
+
+    Codex rollouts have a stable ``(thread id, rollout path)`` identity.  The
+    Claude-only cwd rotation fallback used to overwrite just the thread id,
+    leaving the old rollout path behind and mixing two conversations on one
+    CSM row.
+    """
+    _, sm, es, _ = setup
+    async with sm() as db:
+        db.add(Session(
+            id="codex-bound", cwd="/same", agent="codex",
+            type=SessionType.INTERACTIVE, status=SessionStatus.IDLE,
+            external_session_id="own-thread",
+            rollout_path="/rollout/own-thread.jsonl",
+        ))
+        await db.commit()
+
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC),
+        session_id="other-thread",
+        project_path="/same",
+        payload={
+            "backend": "codex",
+            "assistant_text": "reply from another conversation",
+            "rollout_path": "/rollout/other-thread.jsonl",
+        },
+    ))
+
+    async with sm() as db:
+        row = await db.get(Session, "codex-bound")
+        notifications = (await db.execute(select(Notification))).scalars().all()
+        assert row.external_session_id == "own-thread"
+        assert row.rollout_path == "/rollout/own-thread.jsonl"
+        assert row.last_assistant_msg is None
+        assert notifications == []
+
+
+async def test_codex_fallback_refuses_ambiguous_unbound_sessions(setup):
+    """A cwd is not enough to choose between two unbound Codex PTYs."""
+    _, sm, es, _ = setup
+    now = datetime.now(UTC).replace(tzinfo=None)
+    async with sm() as db:
+        db.add_all([
+            Session(
+                id="codex-newer", cwd="/same", agent="codex",
+                type=SessionType.INTERACTIVE, status=SessionStatus.RUNNING,
+                last_activity_ts=now,
+            ),
+            Session(
+                id="codex-older", cwd="/same", agent="codex",
+                type=SessionType.INTERACTIVE, status=SessionStatus.RUNNING,
+                last_activity_ts=now - timedelta(seconds=10),
+            ),
+        ])
+        await db.commit()
+
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC),
+        session_id="unknown-thread",
+        project_path="/same",
+        payload={
+            "backend": "codex",
+            "assistant_text": "cannot be attributed safely",
+            "rollout_path": "/rollout/unknown-thread.jsonl",
+        },
+    ))
+
+    async with sm() as db:
+        newer = await db.get(Session, "codex-newer")
+        older = await db.get(Session, "codex-older")
+        notifications = (await db.execute(select(Notification))).scalars().all()
+        assert newer.external_session_id is None
+        assert older.external_session_id is None
+        assert notifications == []
+
+
+async def test_claude_fallback_refuses_ambiguous_same_cwd_sessions(setup):
+    """Recency must never choose ownership when two Claude rows share cwd."""
+    _, sm, es, _ = setup
+    now = datetime.now(UTC).replace(tzinfo=None)
+    async with sm() as db:
+        db.add_all([
+            Session(
+                id="claude-newer", cwd="/same", agent="claude",
+                type=SessionType.INTERACTIVE, status=SessionStatus.RUNNING,
+                external_session_id="thread-a", last_activity_ts=now,
+            ),
+            Session(
+                id="claude-older", cwd="/same", agent="claude",
+                type=SessionType.INTERACTIVE, status=SessionStatus.RUNNING,
+                external_session_id="thread-b",
+                last_activity_ts=now - timedelta(seconds=10),
+            ),
+        ])
+        await db.commit()
+
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC),
+        session_id="unknown-thread",
+        project_path="/same",
+        payload={"agent": "claude", "assistant_text": "ambiguous"},
+    ))
+
+    async with sm() as db:
+        newer = await db.get(Session, "claude-newer")
+        older = await db.get(Session, "claude-older")
+        notifications = (await db.execute(select(Notification))).scalars().all()
+        assert newer.external_session_id == "thread-a"
+        assert older.external_session_id == "thread-b"
+        assert notifications == []
+
+
+async def test_codex_projected_owner_rejects_rollout_mismatch(setup):
+    _, sm, es, _ = setup
+    async with sm() as db:
+        db.add(Session(
+            id="codex-owner", cwd="/same", agent="codex",
+            type=SessionType.INTERACTIVE, status=SessionStatus.RUNNING,
+            external_session_id="thread-a",
+            rollout_path="/rollout/thread-a.jsonl",
+        ))
+        await db.commit()
+
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC),
+        session_id="thread-b",
+        project_path="/same",
+        payload={
+            "agent": "codex",
+            "csm_session_id": "codex-owner",
+            "rollout_path": "/rollout/thread-b.jsonl",
+            "assistant_text": "wrong conversation",
+        },
+    ))
+
+    async with sm() as db:
+        row = await db.get(Session, "codex-owner")
+        notifications = (await db.execute(select(Notification))).scalars().all()
+        assert row.last_assistant_msg is None
+        assert notifications == []
+
+
+async def test_codex_projected_owner_routes_without_rebinding_stale_identity(setup):
+    """EventStream's exact rollout-path projection wins over stale DB ids.
+
+    This keeps pre-fix rows usable while their durable identity is repaired:
+    notification delivery follows the explicit CSM row id but must not perform
+    another cwd-based identity mutation.
+    """
+    _, sm, es, _ = setup
+    async with sm() as db:
+        db.add(Session(
+            id="codex-projected", cwd="/same", agent="codex",
+            type=SessionType.INTERACTIVE, status=SessionStatus.RUNNING,
+            external_session_id="stale-thread",
+            rollout_path="/rollout/real-thread.jsonl",
+        ))
+        await db.commit()
+
+    await es.emit(Event(
+        type=EventType.MESSAGE_ASSISTANT_DONE,
+        ts=datetime.now(UTC),
+        session_id="real-thread",
+        project_path="/same",
+        payload={
+            "agent": "codex",
+            "backend": "codex",
+            "csm_session_id": "codex-projected",
+            "assistant_text": "the row's real rollout reply",
+            "rollout_path": "/rollout/real-thread.jsonl",
+        },
+    ))
+
+    async with sm() as db:
+        row = await db.get(Session, "codex-projected")
+        notifications = (await db.execute(select(Notification))).scalars().all()
+        assert row.external_session_id == "stale-thread"
+        assert row.rollout_path == "/rollout/real-thread.jsonl"
+        assert row.last_assistant_msg == "the row's real rollout reply"
+        assert [n.session_id for n in notifications] == ["codex-projected"]
+
+
+@pytest.mark.parametrize("agent", ["codex", "opencode", "cursor-agent"])
+async def test_fast_codex_turns_dedup_by_turn_id_not_time_window(setup, agent):
+    """Distinct Codex turns must not look like rapid JSONL mirror events."""
+    _, sm, es, _ = setup
+    async with sm() as db:
+        db.add(Session(
+            id="codex-fast", cwd="/tmp", agent=agent,
+            type=SessionType.INTERACTIVE, status=SessionStatus.RUNNING,
+            external_session_id="codex-fast-thread",
+        ))
+        await db.commit()
+
+    async def complete(turn_id: str, text: str) -> None:
+        await es.emit(Event(
+            type=EventType.MESSAGE_ASSISTANT_DONE,
+            ts=datetime.now(UTC),
+            session_id="codex-fast-thread",
+            project_path="/tmp",
+            payload={"backend": agent, "turn_id": turn_id,
+                     "assistant_text": text},
+        ))
+
+    await complete("turn-1", "first answer")
+    await complete("turn-1", "first answer")  # same-turn mirror/replay
+    await complete("turn-2", "second answer")  # distinct, but still <2s
+
+    async with sm() as db:
+        rows = list((await db.execute(select(Notification))).scalars())
+        assert len(rows) == 1
+        assert rows[0].title == "2 new messages"
+        assert rows[0].body == "second answer"
 
 
 async def test_mark_session_read(setup):

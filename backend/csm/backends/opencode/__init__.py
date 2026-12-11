@@ -1,0 +1,1 @@
+"""OpenCode native terminal adapter."""

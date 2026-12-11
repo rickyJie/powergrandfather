@@ -38,11 +38,15 @@ function row(over: Partial<SessionRow> = {}): SessionRow {
 // that never unmounts. Everything after that arrives on the app-level
 // `/api/sessions/events` socket, which App.vue owns.)
 async function drawer(rows: SessionRow[] = []) {
-  vi.spyOn(sessionsApi, "list").mockResolvedValue({
-    count: rows.length,
-    items: rows,
-    has_more: false,
-  } as never);
+  // Honours the `status` filter, because the drawer now makes TWO queries on
+  // mount — the live list and a small "recently closed" one. A mock that
+  // returns every row to both put the same running session under both
+  // headings, which the real server never would.
+  vi.spyOn(sessionsApi, "list").mockImplementation(async (params = {}) => {
+    const wanted = params.status ? new Set(params.status.split(",")) : null;
+    const items = wanted ? rows.filter((r) => wanted.has(r.status)) : rows;
+    return { count: items.length, items, has_more: false } as never;
+  });
   const w = mount(SessionDrawer, {
     global: { plugins: [Vant, router] },
   });
@@ -180,5 +184,46 @@ describe("SessionDrawer", () => {
     const w = await drawer([row({ unread_count: 3 })]);
 
     expect(w.find(".badge").exists()).toBe(false);
+  });
+});
+
+describe("recently closed", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
+  it("shows the last few closed sessions without being asked", async () => {
+    // "What was I just doing" is the common reason to reopen an ended
+    // session, and it used to cost expanding History — which fetches 100 rows
+    // over the tunnel to surface the two you wanted.
+    const w = await drawer([
+      row({ id: "live", status: "running", title: "current" }),
+      row({ id: "dead", status: "exited", title: "finished" }),
+    ]);
+
+    expect(w.text()).toContain("Recently closed");
+    expect(w.text()).toContain("finished");
+  });
+
+  it("asks the server for terminal states in end order", async () => {
+    // `ended_at`, not the default start order: a session opened three weeks
+    // ago and closed minutes ago must outrank one opened and closed
+    // yesterday, and start-order buries it.
+    await drawer([row({ id: "dead", status: "exited" })]);
+
+    const calls = vi.mocked(sessionsApi.list).mock.calls.map(([p]) => p ?? {});
+    const closed = calls.find((p) => p.status === "crashed,exited,orphaned");
+    expect(closed).toBeTruthy();
+    expect(closed!.order).toBe("ended_at");
+    expect(closed!.limit).toBe(7);
+  });
+
+  it("never lists a live session under it", async () => {
+    const w = await drawer([row({ id: "live", status: "running", title: "current" })]);
+
+    // The section is absent entirely rather than showing the running session
+    // a second time under a heading that would be a lie.
+    expect(w.text()).not.toContain("Recently closed");
+    expect(w.findAll(".row")).toHaveLength(1);
   });
 });

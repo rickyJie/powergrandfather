@@ -7,9 +7,9 @@ row per agent.
 Holds snapshots for BOTH claude and codex probes, discriminated by
 `agent`. Both agents write into the SAME shared columns (session_pct /
 session_reset / week_pct / week_reset / tier / subscription_type) so the
-API + frontend render both from one code path. Codex has no 5h session
-window (its /status only reports the weekly limit), so codex rows leave
-session_pct / session_reset = None.
+API + frontend render both from one code path. Some Codex plans expose
+only a weekly window, so their rows leave session_pct / session_reset =
+None.
 
 The four codex_* columns below are LEGACY (once held /usage-panel
 history — lifetime / peak / streak / longest task). Retained in schema
@@ -43,8 +43,8 @@ class UsageSnapshot(Base):
     )
 
     # ---- Shared quota fields ----
-    # Claude fills all six from `/usage`. Codex fills week_* + tier from
-    # `/status` and leaves session_* as None (no 5h window).
+    # Claude fills all six from `/usage`. Codex fills the windows exposed by
+    # its structured rate-limit response (or legacy `/status` fallback).
     session_pct: Mapped[int | None] = mapped_column(Integer, nullable=True)
     session_reset: Mapped[str | None] = mapped_column(String(200), nullable=True)
     week_pct: Mapped[int | None] = mapped_column(Integer, nullable=True)

@@ -26,6 +26,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -47,6 +48,7 @@ import net.schmizz.sshj.userauth.password.Resource
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.net.BindException
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.ServerSocket
 
 /**
@@ -114,6 +116,13 @@ class SshTunnelService : Service() {
         OkHttpClient.Builder()
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
+    private val ossProbeClient by lazy {
+        OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .callTimeout(2, TimeUnit.SECONDS)
+            .followRedirects(false)
             .build()
     }
 
@@ -263,11 +272,6 @@ class SshTunnelService : Service() {
                 val key = tempKeyProvider(profile.privateKey, profile.passphrase)
                 client.authPublickey(profile.user, key)
 
-                TunnelStateBus.post(TunnelStatus.CONNECTED, "tunnel up: :${profile.localPort} → ${profile.host}:${profile.remotePort}")
-                updateNotif(getString(R.string.notification_title_connected))
-                attempt = 0
-                connected = true
-
                 // ONE ServerSocket bound for the WHOLE SSH session. The old shape
                 // rebound per re-listen, so 127.0.0.1:localPort had NO listener
                 // during the gap and the SPA's parallel cold-load connections got
@@ -276,6 +280,10 @@ class SshTunnelService : Service() {
                 // forwarded connection fails.
                 val ss = bindLocalPort(profile.localPort)
                 try {
+                    TunnelStateBus.post(TunnelStatus.CONNECTED, "tunnel up: :${profile.localPort} → ${profile.host}:${profile.remotePort}")
+                    updateNotif(getString(R.string.notification_title_connected))
+                    attempt = 0
+                    connected = true
                     val params = Parameters(
                         "127.0.0.1", profile.localPort,
                         "127.0.0.1", profile.remotePort,
@@ -292,6 +300,7 @@ class SshTunnelService : Service() {
                     // when this block leaves — no detached straggler that could
                     // fire after the job is gone.
                     coroutineScope {
+                        val ossJob = launch { observeOssForwarding(client, profile) }
                         // Watchdog: when the SSH session drops (keepalive death)
                         // while we're blocked in accept(), tear down via
                         // forwarder.close() — it interrupts the listen thread AND
@@ -322,6 +331,7 @@ class SshTunnelService : Service() {
                                 if (coroutineContext.isActive && client.isConnected && !ss.isClosed) delay(250)
                             }
                         } finally {
+                            ossJob.cancel()
                             watcher.cancelAndJoin()
                         }
                     }
@@ -367,6 +377,47 @@ class SshTunnelService : Service() {
             } finally {
                 inBackoff = false
             }
+        }
+    }
+
+    private suspend fun observeOssForwarding(client: SSHClient, profile: ConfigStore.Profile) {
+        try {
+            ConfigStore.ossEnabled.collectLatest { enabled ->
+                TunnelStateBus.ossState.postValue(OssTunnelStatus.WAITING)
+                if (!enabled) return@collectLatest
+
+                val localPort = ConfigStore.ossLocalPort(profile)
+                val probe = Request.Builder()
+                    .url("http://127.0.0.1:$localPort/healthz")
+                    .header("Connection", "close")
+                    .build()
+                TunnelStateBus.ossState.postValue(OssTunnelStatus.CONNECTING)
+                while (coroutineContext.isActive && client.isConnected) {
+                    try {
+                        OssPortForwarder(client, localPort, ConfigStore.OSS_REMOTE_PORT).use { listener ->
+                            while (coroutineContext.isActive && listener.isListening && client.isConnected) {
+                                val ready = runCatching {
+                                    ossProbeClient.newCall(probe).execute().use { response ->
+                                        response.code == 204 && response.header("X-Oss-Reader") == "1"
+                                    }
+                                }.getOrDefault(false)
+                                if (coroutineContext.isActive) {
+                                    TunnelStateBus.ossState.postValue(
+                                        if (ready) OssTunnelStatus.READY else OssTunnelStatus.UNAVAILABLE,
+                                    )
+                                }
+                                delay(5000)
+                            }
+                        }
+                    } catch (e: java.io.IOException) {
+                        Log.w(TAG, "Could not bind OSS listener on $localPort", e)
+                    }
+                    TunnelStateBus.ossState.postValue(OssTunnelStatus.UNAVAILABLE)
+                    delay(5000)
+                }
+            }
+        } finally {
+            TunnelStateBus.ossState.postValue(OssTunnelStatus.WAITING)
         }
     }
 

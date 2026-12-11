@@ -13,10 +13,20 @@ from enum import StrEnum
 class SyncModule(StrEnum):
     """Top-level module identifier used by `sync_config.module` and
     every downstream table's `module` column.
+
+    `MEMORY` and `MEMORY_STORE` are different things and the names are the
+    only warning you get. `MEMORY` fans a hand-written instruction FILE
+    (`~/.claude/CLAUDE.md`) out as a marker block — resident in every
+    prompt, per-turn cost. `MEMORY_STORE` (added 2026-09-23) fans the
+    `memory_entry` table into each agent's native long-term memory store —
+    retrieved on demand, per-lookup cost. They share a scheduler and a
+    config row shape and nothing else; `MEMORY_STORE` has no drift poller
+    and no A→B migrate path.
     """
     MEMORY = "memory"
     MCP = "mcp"
     SKILLS = "skills"
+    MEMORY_STORE = "memory_store"
 
 
 class DriftResourceType(StrEnum):

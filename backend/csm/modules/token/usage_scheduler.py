@@ -3,8 +3,8 @@
 Runs periodically. Each tick fires an independent probe per adapter:
     - claude: `usage_polling.UsagePoller` → `/usage` slash-cmd (session%
       + week% + tier)
-    - codex:  `codex_usage_probe.CodexUsagePoller` → `/status` slash-cmd
-      (week% + tier). Codex has no 5h session window.
+    - codex:  `codex_usage_probe.CodexUsagePoller` → structured app-server
+      rate limits, with `/status` fallback for older releases.
 
 Both probes are per-agent — a claude-only user sees the claude card;
 codex-only user sees the codex card; a user with both installed gets
@@ -12,11 +12,11 @@ both persisted and the Tokens page picks which to render per scope.
 
 Persistence goes to `usage_snapshot` with `agent` discriminator so the
 API can pull "latest per agent". Codex writes into the same shared
-columns as claude (session_pct=None, week_pct, tier, ...) so the API
+columns as claude (session_pct, week_pct, tier, ...) so the API
 serializer and frontend render both agents through one code path.
 Persistence + probe are best-effort — a crashed probe writes a marker
-snapshot with `error=` so the UI can render "N/A" instead of stale
-numbers.
+snapshot with `error=`; the API retains the last successful values and
+reports the newer attempt separately.
 """
 from __future__ import annotations
 
@@ -32,6 +32,26 @@ from csm.modules.token.usage_polling import UsagePoller, UsageProbeResult
 from csm.utils.time import now_utc_naive
 
 log = logging.getLogger(__name__)
+
+
+def _pane_worth_keeping(r: Any) -> bool:
+    """Should this probe's raw pane be persisted for later diagnosis?
+
+    The pane used to be kept only when `error` was set — and a missing
+    reset string is not an error, because both percentages parsed. So the
+    one failure mode that can only be diagnosed from the pane was also the
+    only one that threw it away: claude's 5-hour reset time read "—" for
+    three days and every snapshot behind it had `raw_pane` NULL.
+
+    A bar whose percentage parsed but whose reset line did not is a parser
+    problem by definition, so keep it. Both missing is an old CLI that has
+    no such window (codex before 0.145.0), which is not — and keeping those
+    would mean storing 4 KB on every tick forever.
+    """
+    if r.error:
+        return True
+    return ((r.session_pct is not None and r.session_reset is None)
+            or (r.week_pct is not None and r.week_reset is None))
 
 
 class UsageScheduler:
@@ -163,6 +183,19 @@ class UsageScheduler:
                     raw_pane='', error=f'crash: {e.__class__.__name__}: {e}',
                     duration_ms=0, fetched_at=now_utc_naive(),
                 )
+            if r is None:
+                # `probe()` returns None on its wall-clock guard. The write
+                # below dereferences `r`, so this used to raise into the
+                # persist handler and leave NO row — the one outcome where the
+                # history going silent is the only symptom, and it reads
+                # identically to "the scheduler stopped ticking". Record it.
+                r = UsageProbeResult(
+                    session_pct=None, session_reset=None,
+                    week_pct=None, week_reset=None,
+                    tier=None, subscription_type=None,
+                    raw_pane='', error='probe wall-clock timeout (no result)',
+                    duration_ms=0, fetched_at=now_utc_naive(),
+                )
         try:
             async with self._sm() as db:
                 db.add(UsageSnapshot(
@@ -177,7 +210,7 @@ class UsageScheduler:
                     source=source,
                     duration_ms=r.duration_ms,
                     error=r.error,
-                    raw_pane=r.raw_pane if r.error else None,
+                    raw_pane=r.raw_pane if _pane_worth_keeping(r) else None,
                 ))
                 await db.commit()
         except Exception:
@@ -213,10 +246,11 @@ class UsageScheduler:
                     raw_pane='', error=f'crash: {e.__class__.__name__}: {e}',
                     duration_ms=0, fetched_at=now_utc_naive(),
                 )
-        # Codex writes into the SAME shared columns claude uses (no
-        # session window, so those stay None). Legacy codex_lifetime/peak/
-        # streak/longest columns are left NULL — kept in schema for
-        # backward compatibility but no longer written.
+        # Codex writes into the SAME shared columns claude uses, 5h window
+        # included since 0.145.0 (None on an older CLI that has no such
+        # line). Legacy codex_lifetime/peak/streak/longest columns are left
+        # NULL — kept in schema for backward compatibility but no longer
+        # written.
         try:
             async with self._sm() as db:
                 db.add(UsageSnapshot(
@@ -231,7 +265,7 @@ class UsageScheduler:
                     source=source,
                     duration_ms=r.duration_ms,
                     error=r.error,
-                    raw_pane=r.raw_pane if r.error else None,
+                    raw_pane=r.raw_pane if _pane_worth_keeping(r) else None,
                 ))
                 await db.commit()
         except Exception:

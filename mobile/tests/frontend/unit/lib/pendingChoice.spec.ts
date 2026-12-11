@@ -23,6 +23,27 @@ const asst = (text: string): TranscriptEvent =>
   ({ type: "assistant_text", ts: "t", text } as never);
 
 describe("detectPendingChoice", () => {
+  it("uses Codex digit shortcuts and retains async questions after a receipt", () => {
+    const request = toolStart("functions.request_user_input_async", "q", {
+      questions: [{ title: "Pick one", options: ["A", "B"] }],
+    });
+    const receipt: TranscriptEvent = {
+      type: "tool_use_result", ts: "t2", tool_id: "q", ok: null,
+      preview: '{"accepted":true}', pending_resolved: false,
+    };
+    const pc = detectPendingChoice([request, receipt, toolStart("Bash", "b", {})]);
+    expect(pc?.kind).toBe("codex");
+    expect(pc?.steps[0].options.map((o) => o.keys)).toEqual(["1", "2"]);
+    expect(detectPendingChoice([request, receipt, toolResult("q")])).toBeNull();
+  });
+
+  it("restores Codex question progress and supports freeform-only questions", () => {
+    const pc = pendingChoiceFromServer({ tool: "request_user_input", tool_id: "q", step: 1,
+      input: { questions: [{ question: "Choose", options: [{ label: "A" }] }, { question: "Details" }] },
+    });
+    expect(pc?.initialStep).toBe(1);
+    expect(pc?.steps[1].freeText).toBe(true);
+  });
   it("returns null when there is no interactive tool_use", () => {
     expect(detectPendingChoice([asst("hi")])).toBeNull();
     expect(detectPendingChoice([toolStart("Bash", "b1", {})])).toBeNull();

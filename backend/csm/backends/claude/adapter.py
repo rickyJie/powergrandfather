@@ -41,6 +41,7 @@ from csm.backends.claude.events import derive_claude_events
 from csm.backends.claude.hooks import build_hooks_settings_json
 from csm.core import paths as _paths
 from csm.core.events import Event, EventType
+from csm.modules.memory import claude_store as _claude_store
 from csm.modules.sync.atomic_write import atomic_write_with_hash_guard
 from csm.modules.sync.cli_runner import CLIResult, run_cli
 from csm.modules.sync.cli_runner import probe_sync_capabilities as _probe_helper
@@ -69,6 +70,7 @@ class ClaudeAdapter:
         Capability.HOOKS,
         Capability.INTERACTIVE_STREAM,
         Capability.RESUME_SESSION,
+        Capability.TRANSCRIPT_ROTATION,
         # ~/.claude/projects/**/*.jsonl, tailed by scan_events().
         Capability.TRANSCRIPT,
         # SYNC_MEMORY is always true (markdown files, no CLI subcommand
@@ -76,6 +78,10 @@ class ClaudeAdapter:
         # claude version and appear in `probe_sync_capabilities()` only
         # when the CLI honours `mcp --help` / `skill --help`.
         Capability.SYNC_MEMORY,
+        # MEMORY_STORE is likewise unconditional: the store is a directory
+        # of markdown under projects/<slug>/memory, so there is nothing to
+        # probe and no CLI version that removes it.
+        Capability.MEMORY_STORE,
     })
 
     def default_argv(self) -> str:
@@ -560,6 +566,36 @@ class ClaudeAdapter:
         """
         return None
 
+    # ---- long-term memory store (v3) ---------------------------------
+
+    def memory_store_root(self, project_cwd: str | None) -> Path | None:
+        """`<claude_home>/projects/<slug>/memory`, or None.
+
+        Claude has no global memory store — its memory is per-project by
+        construction — so `project_cwd=None` is answered with None rather
+        than falling back to somewhere global-ish.
+        """
+        if project_cwd is None:
+            return None
+        return _claude_store.resolve_memory_dir(
+            _paths.claude_projects_dir(), project_cwd, create=True,
+        )
+
+    def write_memory_store(
+        self, entries: list[Any], *, project_cwd: str | None,
+    ) -> dict[str, Any]:
+        """Materialise CSM-owned memories. See base protocol for contract."""
+        return _claude_store.write_store(
+            _paths.claude_projects_dir(),
+            entries,
+            project_cwd=project_cwd,
+            syntax=self.marker_syntax(),
+        )
+
+    def read_memory_store(self, project_cwd: str | None) -> list[dict[str, Any]]:
+        """Claude's own memories only — `csm_*.md` are excluded (spec §5)."""
+        return _claude_store.read_store(_paths.claude_projects_dir(), project_cwd)
+
     def skills_dir(self) -> Path | None:
         return self.home_dir() / "skills"
 
@@ -598,7 +634,7 @@ class ClaudeAdapter:
         subcommand to probe). SYNC_MCP / SYNC_SKILLS only appear if the
         corresponding `--help` returncode is 0.
         """
-        caps: set[Capability] = {Capability.SYNC_MEMORY}
+        caps: set[Capability] = {Capability.SYNC_MEMORY, Capability.MEMORY_STORE}
         probed = await _probe_helper("claude")
         if "mcp" in probed:
             caps.add(Capability.SYNC_MCP)

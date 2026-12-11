@@ -50,15 +50,14 @@ def test_empty_argv_returns_empty():
 # ---------------------------------------------------------------------------
 
 
-def test_codex_argv_injects_cwd_sandbox_and_dangerous_flag():
+def test_codex_argv_injects_cwd_sandbox_and_dangerous_flag_without_effort_override():
     result = build_codex_argv(base_argv=["codex"], cwd="/data/proj")
     argv = result.argv
     assert argv[0] == "codex"
     assert "-C" in argv and argv[argv.index("-C") + 1] == "/data/proj"
     assert "-s" in argv and argv[argv.index("-s") + 1] == "workspace-write"
     assert "--dangerously-bypass-approvals-and-sandbox" in argv
-    assert "-c" in argv
-    assert argv[argv.index("-c") + 1] == 'model_reasoning_effort="xhigh"'
+    assert "-c" not in argv
 
 
 def test_codex_argv_preserves_explicit_reasoning_effort():
@@ -69,7 +68,6 @@ def test_codex_argv_preserves_explicit_reasoning_effort():
     argv = result.argv
     assert argv.count("-c") == 1
     assert 'model_reasoning_effort="medium"' in argv
-    assert 'model_reasoning_effort="xhigh"' not in argv
 
 
 def test_codex_argv_preserves_equals_form_reasoning_effort():
@@ -77,7 +75,7 @@ def test_codex_argv_preserves_equals_form_reasoning_effort():
         base_argv=["codex", '--config=model_reasoning_effort="high"'],
         cwd="/x",
     )
-    assert 'model_reasoning_effort="xhigh"' not in result.argv
+    assert '--config=model_reasoning_effort="high"' in result.argv
 
 
 def test_codex_argv_appends_prompt_positionally():
