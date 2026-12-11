@@ -12,13 +12,14 @@ from csm.backends.base import Capability
 from csm.backends.catalogue import CliSpec, DetectedCli
 
 
-def test_default_registry_has_claude_and_codex():
+def test_default_registry_has_claude_and_codex(monkeypatch):
+    monkeypatch.delenv("CSM_ENABLE_GEMINI_MOCK", raising=False)
+    monkeypatch.setattr("csm.backends.catalogue.resolve_binary", lambda spec: None)
     r = build_default_registry()
-    assert "claude" in r
-    assert "codex" in r
+    assert set(r.names()) == {"claude", "codex"}
 
 
-def test_default_registry_extras_are_all_transcript_less():
+def test_default_registry_extras_are_all_transcript_less(monkeypatch):
     """Anything beyond the two core agents came from the CLI catalogue.
 
     The count is deliberately NOT asserted: the registry now also holds a
@@ -30,6 +31,10 @@ def test_default_registry_extras_are_all_transcript_less():
     A catalogue entry that declared TRANSCRIPT would join EventStream's
     scan_events() fan-out and could double-ingest another adapter's corpus.
     """
+    monkeypatch.delenv("CSM_ENABLE_GEMINI_MOCK", raising=False)
+    monkeypatch.setattr(
+        "csm.backends.catalogue.resolve_binary", lambda spec: f"/opt/test-clis/{spec.id}",
+    )
     r = build_default_registry()
     resumable = set()
     for name in r.names():
